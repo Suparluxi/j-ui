@@ -57,11 +57,12 @@ type nftRuleset struct {
 			Policy string `json:"policy"`
 		} `json:"chain,omitempty"`
 		Rule *struct {
-			Family  string `json:"family"`
-			Table   string `json:"table"`
-			Chain   string `json:"chain"`
-			Handle  int    `json:"handle"`
-			Comment string `json:"comment"`
+			Family  string            `json:"family"`
+			Table   string            `json:"table"`
+			Chain   string            `json:"chain"`
+			Handle  int               `json:"handle"`
+			Comment string            `json:"comment"`
+			Expr    []json.RawMessage `json:"expr,omitempty"`
 		} `json:"rule,omitempty"`
 	} `json:"nftables"`
 }
@@ -444,7 +445,7 @@ func (s System) nftEnsure(ctx context.Context, protocol string, port int) (Resul
 	if err != nil {
 		return Result{}, err
 	}
-	dropChains, existing := nftDropInputChains(ruleset, marker)
+	dropChains, existing, conntrackHandles := nftDropInputChains(ruleset, marker)
 	if len(dropChains) > 0 {
 		args := make([]string, 0)
 		for _, chain := range dropChains {
@@ -454,8 +455,14 @@ func (s System) nftEnsure(ctx context.Context, protocol string, port int) (Resul
 			if len(args) > 0 {
 				args = append(args, ";")
 			}
-			args = append(args, "insert", "rule", chain.Family, chain.Table, chain.Chain,
-				protocol, "dport", strconv.Itoa(port), "accept", "comment", marker)
+			if handle := conntrackHandles[chain]; handle > 0 {
+				args = append(args, "add", "rule", chain.Family, chain.Table, chain.Chain,
+					"position", strconv.Itoa(handle),
+					protocol, "dport", strconv.Itoa(port), "accept", "comment", marker)
+			} else {
+				args = append(args, "insert", "rule", chain.Family, chain.Table, chain.Chain,
+					protocol, "dport", strconv.Itoa(port), "accept", "comment", marker)
+			}
 		}
 		if len(args) == 0 {
 			return Result{Ownership: Owned, Backend: BackendNFTables}, nil
@@ -541,23 +548,78 @@ func (s System) nftRuleset(ctx context.Context) (nftRuleset, error) {
 	return ruleset, nil
 }
 
-func nftDropInputChains(ruleset nftRuleset, marker string) ([]nftChainRef, map[nftChainRef]bool) {
+func nftDropInputChains(ruleset nftRuleset, marker string) ([]nftChainRef, map[nftChainRef]bool, map[nftChainRef]int) {
 	chains := make([]nftChainRef, 0)
 	existing := make(map[nftChainRef]bool)
+	conntrackHandles := make(map[nftChainRef]int)
 	for _, object := range ruleset.Objects {
 		if object.Chain != nil && object.Chain.Hook == "input" && object.Chain.Policy == "drop" &&
 			validNFTReference(object.Chain.Family, object.Chain.Table, object.Chain.Name) {
 			chains = append(chains, nftChainRef{object.Chain.Family, object.Chain.Table, object.Chain.Name})
 		}
-		if object.Rule != nil && object.Rule.Comment == marker {
-			existing[nftChainRef{object.Rule.Family, object.Rule.Table, object.Rule.Chain}] = true
+		if object.Rule != nil {
+			ref := nftChainRef{object.Rule.Family, object.Rule.Table, object.Rule.Chain}
+			if object.Rule.Comment == marker {
+				existing[ref] = true
+			}
+			if object.Rule.Handle > 0 && conntrackHandles[ref] == 0 && nftRuleAcceptsEstablished(object.Rule.Expr) {
+				conntrackHandles[ref] = object.Rule.Handle
+			}
 		}
 	}
 	sort.Slice(chains, func(i, j int) bool {
 		left, right := chains[i], chains[j]
 		return left.Family+"/"+left.Table+"/"+left.Chain < right.Family+"/"+right.Table+"/"+right.Chain
 	})
-	return chains, existing
+	return chains, existing, conntrackHandles
+}
+
+func nftRuleAcceptsEstablished(exprs []json.RawMessage) bool {
+	if len(exprs) == 0 {
+		return false
+	}
+	hasEstablished := false
+	hasAccept := false
+	for _, raw := range exprs {
+		var entry map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return false
+		}
+		if _, ok := entry["accept"]; ok {
+			hasAccept = true
+			continue
+		}
+		matchRaw, ok := entry["match"]
+		if !ok {
+			continue
+		}
+		var match struct {
+			Left struct {
+				CT *struct {
+					Key string `json:"key"`
+				} `json:"ct"`
+			} `json:"left"`
+			Right json.RawMessage `json:"right"`
+		}
+		if err := json.Unmarshal(matchRaw, &match); err != nil || match.Left.CT == nil || match.Left.CT.Key != "state" {
+			return false
+		}
+		var single string
+		if err := json.Unmarshal(match.Right, &single); err == nil && single == "established" {
+			hasEstablished = true
+			continue
+		}
+		var states []string
+		if err := json.Unmarshal(match.Right, &states); err == nil {
+			for _, state := range states {
+				if state == "established" {
+					hasEstablished = true
+					break
+				}
+			}
+		}
+	}
+	return hasEstablished && hasAccept
 }
 
 func validNFTReference(family, table, chain string) bool {

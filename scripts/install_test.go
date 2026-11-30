@@ -27,7 +27,7 @@ func TestInstallContinuesRollbackAndPreservesRecoveryFiles(t *testing.T) {
 	}
 	release := filepath.Join(root, "release")
 	writeFixtureFile(t, filepath.Join(release, "j-ui"), "#!/bin/sh\nexit 0\n", 0o755)
-	writeFixtureFile(t, filepath.Join(release, "sing-box"), "#!/bin/sh\nif [ \"${1:-}\" = version ]; then echo 'sing-box version 1.14.4'; fi\nexit 0\n", 0o755)
+	writeFixtureFile(t, filepath.Join(release, "sing-box"), "#!/bin/sh\nif [ \"${1:-}\" = version ]; then echo 'sing-box version 1.14.6'; fi\nexit 0\n", 0o755)
 	for _, path := range []string{
 		"deploy/j-ui.service", "deploy/j-ui-update.service", "deploy/j-ui-sing-box.service",
 		"deploy/j-ui-residential@.service",
@@ -235,7 +235,7 @@ func TestInstallConfiguresNodeStartPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
-		`readonly singbox_version="1.14.4"`,
+		`readonly singbox_version="1.14.6"`,
 		`install -m 0755 "${temporary_directory}/sing-box" /usr/local/lib/j-ui/sing-box`,
 		`confirm_port) printf 'The current node start port is %s. Use the default configuration [Y/n]: '`,
 		`ask_yes_no "$(i18n confirm_port "$node_start_port")" yes`,
@@ -283,6 +283,12 @@ func TestInstallConfiguresNodeStartPort(t *testing.T) {
 		`JUI_ENABLE_BBR`,
 		`net.core.default_qdisc = fq`,
 		`net.ipv4.tcp_congestion_control = bbr`,
+		`net.core.rmem_max = ${socket_buf_max}`,
+		`net.core.wmem_max = ${socket_buf_max}`,
+		`net.ipv4.tcp_slow_start_after_idle = 0`,
+		`net.ipv4.tcp_mtu_probing = 1`,
+		`net.ipv4.tcp_fastopen = 3`,
+		`net.ipv4.tcp_notsent_lowat = 131072`,
 		`/etc/sysctl.d/99-j-ui-bbr.conf`,
 		`sysctl -n net.ipv4.tcp_available_congestion_control`,
 		`bbr_live_changed=1`,

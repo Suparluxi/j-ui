@@ -1,7 +1,7 @@
 {
   "inbounds": [
     {
-      "congestion_control": "cubic",
+      "congestion_control": "bbr",
       "listen": "127.0.0.1",
       "listen_port": 20004,
       "tag": "node-5",
@@ -22,11 +22,11 @@
           "uuid": "00000000-0000-4000-8000-000000000000"
         }
       ],
-      "zero_rtt_handshake": false
+      "zero_rtt_handshake": true
     }
   ],
   "log": {
-    "level": "info",
+    "level": "warn",
     "timestamp": true
   }
 }

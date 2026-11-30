@@ -92,6 +92,41 @@ func TestNftInsertsRuleIntoPolicyDropInputChain(t *testing.T) {
 	}
 }
 
+func TestNftAddsRuleAfterConntrackAcceptInPolicyDropInputChain(t *testing.T) {
+	var commands []string
+	system := System{
+		Runner: scriptedRunner{run: func(name string, args ...string) ([]byte, error) {
+			command := name + " " + strings.Join(args, " ")
+			commands = append(commands, command)
+			if strings.Join(args, " ") == "-j -a list ruleset" {
+				return []byte(`{"nftables":[
+					{"chain":{"family":"inet","table":"harden","name":"input","type":"filter","hook":"input","prio":0,"policy":"drop"}},
+					{"rule":{"family":"inet","table":"harden","chain":"input","handle":2,"comment":"conntrack","expr":[{"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["established","related"]}},{"accept":null}]}}
+				]}`), nil
+			}
+			return nil, nil
+		}},
+		Lookup: func(name string) (string, error) {
+			if name == "nft" {
+				return "/usr/sbin/nft", nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+	result, err := system.Ensure(context.Background(), "tcp", 8881)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Ownership != Owned || result.Backend != BackendNFTables {
+		t.Fatalf("result = %#v", result)
+	}
+	joined := strings.Join(commands, "\n")
+	want := "nft add rule inet harden input position 2 tcp dport 8881 accept comment jui-tcp-8881"
+	if !strings.Contains(joined, want) {
+		t.Fatalf("expected rule after conntrack handle:\nwant: %s\ngot:\n%s", want, joined)
+	}
+}
+
 func TestNftDoesNotDuplicateRuleInPolicyDropInputChain(t *testing.T) {
 	var commands []string
 	system := System{

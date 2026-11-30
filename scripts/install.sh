@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 readonly repository="${JUI_GITHUB_REPOSITORY:-Suparluxi/j-ui}"
-readonly singbox_version="1.14.4"
+readonly singbox_version="1.14.6"
 language="${JUI_LANGUAGE:-}"
 temporary_directory=""
 installation_started=0
@@ -319,7 +319,7 @@ current_bbr_state() {
 }
 
 enable_bbr_fq_now() {
-  local available qdisc congestion persisted_qdisc persisted_congestion
+  local available qdisc congestion persisted_qdisc persisted_congestion mem_kb socket_buf_max
   modprobe tcp_bbr >/dev/null 2>&1 || true
   modprobe sch_fq >/dev/null 2>&1 || true
   available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
@@ -335,16 +335,35 @@ enable_bbr_fq_now() {
     persisted_qdisc="${persisted_qdisc:-$previous_default_qdisc}"
     persisted_congestion="${persisted_congestion:-$previous_congestion_control}"
   fi
+  mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 524288)"
+  if [[ "$mem_kb" =~ ^[0-9]+$ ]] && (( mem_kb >= 1048576 )); then
+    socket_buf_max=16777216
+  else
+    socket_buf_max=8388608
+  fi
   printf '%s\n' \
     '# Managed by J-UI. Remove this file to stop persisting these settings.' \
     "# previous_default_qdisc=${persisted_qdisc}" \
     "# previous_congestion_control=${persisted_congestion}" \
     'net.core.default_qdisc = fq' \
     'net.ipv4.tcp_congestion_control = bbr' \
+    "net.core.rmem_max = ${socket_buf_max}" \
+    "net.core.wmem_max = ${socket_buf_max}" \
+    'net.core.rmem_default = 262144' \
+    'net.core.wmem_default = 262144' \
+    'net.ipv4.udp_rmem_min = 16384' \
+    'net.ipv4.udp_wmem_min = 16384' \
+    "net.ipv4.tcp_rmem = 4096 131072 ${socket_buf_max}" \
+    "net.ipv4.tcp_wmem = 4096 65536 ${socket_buf_max}" \
+    'net.ipv4.tcp_slow_start_after_idle = 0' \
+    'net.ipv4.tcp_mtu_probing = 1' \
+    'net.ipv4.tcp_fastopen = 3' \
+    'net.ipv4.tcp_notsent_lowat = 131072' \
     > "${temporary_directory}/99-j-ui-bbr.conf"
   install -m 0644 "${temporary_directory}/99-j-ui-bbr.conf" /etc/sysctl.d/99-j-ui-bbr.conf
   sysctl -q -w net.core.default_qdisc=fq
   sysctl -q -w net.ipv4.tcp_congestion_control=bbr
+  sysctl -q -p /etc/sysctl.d/99-j-ui-bbr.conf >/dev/null 2>&1 || true
   bbr_live_changed=1
   qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   congestion="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"

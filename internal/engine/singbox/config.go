@@ -63,7 +63,7 @@ func generate(items []NodeWithClients, configured []model.Outbound, routing bool
 	inbounds := make([]any, 0, len(items))
 	var outbounds []any
 	if routing {
-		outbounds = []any{map[string]any{"type": "direct", "tag": "native"}}
+		outbounds = []any{map[string]any{"type": "direct", "tag": "native", "udp_fragment": true}}
 	}
 	available := make(map[int64]model.Outbound, len(configured))
 	required := make(map[int64]bool)
@@ -171,7 +171,7 @@ func generate(items []NodeWithClients, configured []model.Outbound, routing bool
 	}
 	config := map[string]any{
 		"log": map[string]any{
-			"level":     "info",
+			"level":     "warn",
 			"timestamp": true,
 		},
 		"inbounds": inbounds,
@@ -232,8 +232,8 @@ func inbound(node model.Node, clients []model.Client) (map[string]any, error) {
 		base["tls"] = fileTLS(node)
 	case model.ProtocolTUIC:
 		base["users"] = tuicUsers(active)
-		base["congestion_control"] = "cubic"
-		base["zero_rtt_handshake"] = false
+		base["congestion_control"] = "bbr"
+		base["zero_rtt_handshake"] = true
 		tlsConfig := fileTLS(node)
 		tlsConfig["alpn"] = []string{"h3"}
 		base["tls"] = tlsConfig

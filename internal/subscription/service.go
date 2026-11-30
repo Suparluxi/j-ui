@@ -311,8 +311,9 @@ func URI(node model.Node, client model.Client, host string) (string, error) {
 	case model.ProtocolTUIC:
 		query.Set("sni", setting(node, "server_name"))
 		query.Set("alpn", "h3")
-		query.Set("congestion_control", "cubic")
+		query.Set("congestion_control", "bbr")
 		query.Set("udp_relay_mode", "native")
+		query.Set("reduce_rtt", "1")
 		userInfo := url.PathEscape(credential(client, "uuid")) + ":" + url.PathEscape(credential(client, "password"))
 		return "tuic://" + userInfo + "@" + endpoint + "?" + query.Encode() + "#" + name, nil
 	case model.ProtocolAnyTLS, model.ProtocolAnyTLSReality:
@@ -367,12 +368,14 @@ func Clash(items []item) ([]byte, error) {
 		autoNames = []string{"DIRECT"}
 	}
 	document := map[string]any{
-		"mixed-port": 7890,
-		"mode":       "rule",
-		"proxies":    proxies,
+		"mixed-port":     7890,
+		"mode":           "rule",
+		"unified-delay":  true,
+		"tcp-concurrent": true,
+		"proxies":        proxies,
 		"proxy-groups": []map[string]any{
 			{"name": "PROXY", "type": "select", "proxies": append([]string{"AUTO"}, names...)},
-			{"name": "AUTO", "type": "url-test", "url": "https://www.gstatic.com/generate_204", "interval": 300, "proxies": autoNames},
+			{"name": "AUTO", "type": "url-test", "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50, "proxies": autoNames},
 		},
 		"rules": []string{"MATCH,PROXY"},
 	}
@@ -471,7 +474,9 @@ func singBoxOutbound(node model.Node, client model.Client, host, tag string) (ma
 	case model.ProtocolTUIC:
 		base["uuid"] = credential(client, "uuid")
 		base["password"] = credential(client, "password")
-		base["congestion_control"] = "cubic"
+		base["congestion_control"] = "bbr"
+		base["udp_relay_mode"] = "native"
+		base["zero_rtt_handshake"] = true
 		tlsConfig := tls()
 		tlsConfig["alpn"] = []string{"h3"}
 		base["tls"] = tlsConfig
@@ -520,6 +525,7 @@ func clashProxy(node model.Node, client model.Client, host, name string) (map[st
 		base["uuid"] = credential(client, "uuid")
 		base["network"] = "tcp"
 		base["tls"] = true
+		base["udp"] = true
 		base["servername"] = setting(node, "server_name")
 		if node.Protocol == model.ProtocolVLESSReality {
 			base["flow"] = credential(client, "flow")
@@ -540,6 +546,7 @@ func clashProxy(node model.Node, client model.Client, host, name string) (map[st
 		base["uuid"] = credential(client, "uuid")
 		base["network"] = "ws"
 		base["tls"] = true
+		base["udp"] = true
 		base["servername"] = setting(node, "server_name")
 		base["ws-opts"] = map[string]any{
 			"path":    setting(node, "ws_path"),
@@ -549,6 +556,7 @@ func clashProxy(node model.Node, client model.Client, host, name string) (map[st
 		base["type"] = "trojan"
 		base["password"] = credential(client, "password")
 		base["tls"] = true
+		base["udp"] = true
 		base["sni"] = setting(node, "server_name")
 	case model.ProtocolHysteria2:
 		base["type"] = "hysteria2"
@@ -560,13 +568,16 @@ func clashProxy(node model.Node, client model.Client, host, name string) (map[st
 		base["password"] = credential(client, "password")
 		base["sni"] = setting(node, "server_name")
 		base["alpn"] = []string{"h3"}
-		base["congestion-controller"] = "cubic"
+		base["congestion-controller"] = "bbr"
 		base["udp-relay-mode"] = "native"
+		base["reduce-rtt"] = true
 	case model.ProtocolAnyTLS:
 		base["type"] = "anytls"
 		base["password"] = credential(client, "password")
 		base["tls"] = true
+		base["udp"] = true
 		base["sni"] = setting(node, "server_name")
+		base["client-fingerprint"] = "chrome"
 	case model.ProtocolAnyTLSReality:
 		return nil, errors.New("AnyTLS with Reality is not supported by Mihomo")
 	case model.ProtocolSOCKS5:

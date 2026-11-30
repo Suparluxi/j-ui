@@ -52,6 +52,9 @@ func TestGenerateAllProtocols(t *testing.T) {
 		t.Fatalf("inbounds = %d, want %d", len(document.Inbounds), len(protocols))
 	}
 	tuic := document.Inbounds[6]
+	if tuic["congestion_control"] != "bbr" || tuic["zero_rtt_handshake"] != true {
+		t.Fatalf("TUIC tuning = %v / %v", tuic["congestion_control"], tuic["zero_rtt_handshake"])
+	}
 	tlsConfig := tuic["tls"].(map[string]any)
 	alpn := tlsConfig["alpn"].([]any)
 	if len(alpn) != 1 || alpn[0] != "h3" {

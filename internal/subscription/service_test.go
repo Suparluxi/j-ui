@@ -422,3 +422,77 @@ func TestClashIsValidYAML(t *testing.T) {
 		t.Fatalf("unexpected YAML:\n%s", body)
 	}
 }
+
+func TestNetworkOptimizationsInSubscriptions(t *testing.T) {
+	client := model.Client{Name: "default", Credential: map[string]any{
+		"uuid": "00000000-0000-4000-8000-000000000000", "password": "secret", "flow": "xtls-rprx-vision",
+	}}
+	tuicNode := model.Node{
+		ID: 3, Name: "TUIC", Protocol: model.ProtocolTUIC, Port: 8883,
+		Settings: map[string]any{"server_name": "example.com"},
+	}
+	link, err := URI(tuicNode, client, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Query().Get("congestion_control") != "bbr" || parsed.Query().Get("reduce_rtt") != "1" {
+		t.Fatalf("unexpected TUIC URI: %s", link)
+	}
+
+	items := []item{
+		{
+			host: "example.com",
+			node: model.Node{
+				ID: 1, Name: "Reality", Protocol: model.ProtocolVLESSReality, Port: 8881,
+				Settings: map[string]any{"server_name": "example.com", "public_key": "pub", "short_id": "abcd"},
+			},
+			client: client,
+		},
+		{host: "example.com", node: tuicNode, client: client},
+		{
+			host: "example.com",
+			node: model.Node{
+				ID: 5, Name: "AnyTLS", Protocol: model.ProtocolAnyTLS, Port: 8885,
+				Settings: map[string]any{"server_name": "example.com"},
+			},
+			client: client,
+		},
+	}
+	clashYAML, err := Clash(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clashText := string(clashYAML)
+	for _, want := range []string{
+		"unified-delay: true",
+		"tcp-concurrent: true",
+		"tolerance: 50",
+		"congestion-controller: bbr",
+		"reduce-rtt: true",
+		"udp: true",
+		"client-fingerprint: chrome",
+	} {
+		if !strings.Contains(clashText, want) {
+			t.Fatalf("Clash subscription missing %q:\n%s", want, clashText)
+		}
+	}
+
+	sbJSON, err := SingBox(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbText := string(sbJSON)
+	for _, want := range []string{
+		`"congestion_control": "bbr"`,
+		`"udp_relay_mode": "native"`,
+		`"zero_rtt_handshake": true`,
+	} {
+		if !strings.Contains(sbText, want) {
+			t.Fatalf("sing-box subscription missing %q:\n%s", want, sbText)
+		}
+	}
+}

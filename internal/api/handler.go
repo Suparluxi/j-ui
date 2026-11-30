@@ -30,7 +30,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/vpngate"
 )
 
-var Version = "1.1.7"
+var Version = "1.1.9"
 
 const countryLookupBaseURL = "https://ip.net.coffee/api/ip/lookup/"
 
