@@ -295,9 +295,17 @@ for required in j-ui deploy/j-ui.service deploy/j-ui-update.service deploy/j-ui-
     exit 1
   fi
 done
+expected_singbox_version="$(sed -n 's/^readonly singbox_version="\([^"]*\)"$/\1/p' "${temporary_directory}/scripts/update.sh" | head -n 1)"
+if [[ -z "$expected_singbox_version" ]]; then
+  expected_singbox_version="$singbox_version"
+fi
+if [[ ! "$expected_singbox_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Release archive declares invalid sing-box version: ${expected_singbox_version}" >&2
+  exit 1
+fi
 candidate_singbox_version="$("${temporary_directory}/sing-box" version | sed -n '1s/^sing-box version //p')"
-if [[ "$candidate_singbox_version" != "$singbox_version" ]]; then
-  echo "Release archive contains sing-box ${candidate_singbox_version:-unknown}; expected ${singbox_version}." >&2
+if [[ "$candidate_singbox_version" != "$expected_singbox_version" ]]; then
+  echo "Release archive contains sing-box ${candidate_singbox_version:-unknown}; expected ${expected_singbox_version}." >&2
   exit 1
 fi
 if [[ -s /etc/j-ui/sing-box.json ]]; then

@@ -23,6 +23,98 @@ func TestUpdatePreservesRecoveryBundleWhenRollbackIsIncomplete(t *testing.T) {
 	testUpdateRollback(t, true)
 }
 
+func TestUpdateAllowsCrossSingBoxVersionUpgrade(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("fixture archive name is amd64")
+	}
+	runCase := func(t *testing.T, archiveDeclaredVersion, archiveBinaryVersion string) (string, error) {
+		t.Helper()
+		root := t.TempDir()
+		script, err := os.ReadFile("update.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacements := map[string]string{
+			"/usr/local/bin/j-ui":                    filepath.Join(root, "usr/local/bin/j-ui"),
+			"/usr/local/lib/j-ui":                    filepath.Join(root, "usr/local/lib/j-ui"),
+			"/var/backups/j-ui":                      filepath.Join(root, "var/backups/j-ui"),
+			"/etc/j-ui":                              filepath.Join(root, "etc/j-ui"),
+			"/var/lib/j-ui":                          filepath.Join(root, "var/lib/j-ui"),
+			"/run/lock/j-ui-lifecycle.lock":          filepath.Join(root, "run/lock/j-ui-lifecycle.lock"),
+			"if [[ ${EUID:-$(id -u)} -ne 0 ]]; then": "if false; then",
+		}
+		rewritten := string(script)
+		for old, replacement := range replacements {
+			rewritten = strings.ReplaceAll(rewritten, old, replacement)
+		}
+		scriptPath := filepath.Join(root, "update.sh")
+		if err := os.WriteFile(scriptPath, []byte(rewritten), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "run/lock"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Sentinel backup command stops right after sing-box version & check succeed.
+		writeFixtureFile(t, filepath.Join(root, "usr/local/bin/j-ui"), "#!/bin/sh\nif [ \"${1:-}\" = backup ]; then echo PASSED_SINGBOX_CHECK >&2; exit 99; fi\nexit 0\n", 0o700)
+
+		release := filepath.Join(root, "release")
+		writeFixtureFile(t, filepath.Join(release, "j-ui"), "#!/bin/sh\nexit 0\n", 0o755)
+		writeFixtureFile(t, filepath.Join(release, "sing-box"), fmt.Sprintf("#!/bin/sh\nif [ \"${1:-}\" = version ]; then echo 'sing-box version %s'; fi\nexit 0\n", archiveBinaryVersion), 0o755)
+		for _, path := range []string{
+			"deploy/j-ui.service", "deploy/j-ui-update.service", "deploy/j-ui-sing-box.service",
+			"deploy/j-ui-residential@.service",
+			"deploy/j-ui-certificate-renew.service", "deploy/j-ui-certificate-renew.timer",
+			"deploy/j-ui-certificate-issue@.service",
+			"deploy/nftables-j-ui.conf",
+			"scripts/uninstall.sh", "scripts/manage.sh", "scripts/ssl.sh", "scripts/argo.sh",
+		} {
+			writeFixtureFile(t, filepath.Join(release, path), "new-"+path+"\n", 0o755)
+		}
+		writeFixtureFile(t, filepath.Join(release, "scripts/update.sh"), fmt.Sprintf("#!/usr/bin/env bash\nreadonly singbox_version=%q\n", archiveDeclaredVersion), 0o755)
+
+		archiveName := "j-ui_9.9.9_linux_amd64.tar.gz"
+		archivePath := filepath.Join(root, archiveName)
+		createArchive(t, archivePath, release)
+		archiveBytes, err := os.ReadFile(archivePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checksumsPath := filepath.Join(root, "checksums.txt")
+		checksum := fmt.Sprintf("%x  %s\n", sha256.Sum256(archiveBytes), archiveName)
+		if err := os.WriteFile(checksumsPath, []byte(checksum), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		fakeBin := filepath.Join(root, "fake-bin")
+		writeFixtureFile(t, filepath.Join(fakeBin, "curl"), `#!/bin/sh
+set -eu
+case "$2" in
+  *checksums.txt) cp "$TEST_CHECKSUMS" "$4" ;;
+  *) cp "$TEST_ARCHIVE" "$4" ;;
+esac
+`, 0o755)
+		command := exec.Command("bash", scriptPath)
+		command.Env = append(os.Environ(),
+			"JUI_VERSION=9.9.9",
+			"TEST_ARCHIVE="+archivePath,
+			"TEST_CHECKSUMS="+checksumsPath,
+			"PATH="+fakeBin+":"+os.Getenv("PATH"),
+		)
+		out, err := command.CombinedOutput()
+		return string(out), err
+	}
+
+	out, _ := runCase(t, "1.14.9", "1.14.9")
+	if !strings.Contains(out, "PASSED_SINGBOX_CHECK") {
+		t.Fatalf("expected cross-version sing-box upgrade to pass version check, got:\n%s", out)
+	}
+
+	out, err := runCase(t, "1.14.9", "1.14.6")
+	if err == nil || !strings.Contains(out, "expected 1.14.9") {
+		t.Fatalf("expected mismatched sing-box archive to fail with expected 1.14.9, err=%v out:\n%s", err, out)
+	}
+}
+
 func TestUpdateHealthCheckSupportsLoopbackHTTPS(t *testing.T) {
 	script, err := os.ReadFile("update.sh")
 	if err != nil {
