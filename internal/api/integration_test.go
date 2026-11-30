@@ -959,7 +959,7 @@ func TestAuthenticatedLifecycleAndTokenReset(t *testing.T) {
 	if err := json.NewDecoder(subscriptionInfo.Body).Decode(&subscriptionPaths); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"base64Path", "v2rayNPath", "shadowrocketPath", "clashPath", "singBoxPath"} {
+	for _, key := range []string{"base64Path", "v2rayNPath", "shadowrocketPath", "clashPath", "clashGlobalPath", "singBoxPath"} {
 		if subscriptionPaths[key] == "" {
 			t.Fatalf("subscription info missing %s: %#v", key, subscriptionPaths)
 		}
@@ -979,7 +979,20 @@ func TestAuthenticatedLifecycleAndTokenReset(t *testing.T) {
 			t.Fatalf("%s subscription status = %d content-type=%q body=%s", format,
 				rendered.Code, rendered.Header().Get("Content-Type"), rendered.Body.String())
 		}
+		if format == "clash" && (!strings.Contains(rendered.Body.String(), "strict-route: true") ||
+			!strings.Contains(rendered.Body.String(), "GEOSITE,category-ai-!cn,PROXY")) {
+			t.Fatalf("default clash subscription missing anti-leak split rules:\n%s", rendered.Body.String())
+		}
 	}
+	globalClash := performJSON(handler, http.MethodGet, subscriptionPaths["clashGlobalPath"], nil, "", "")
+	if globalClash.Code != http.StatusOK || globalClash.Header().Get("Content-Type") != "application/yaml; charset=utf-8" ||
+		strings.Contains(globalClash.Body.String(), "strict-route: true") ||
+		!strings.Contains(globalClash.Body.String(), "MATCH,PROXY") {
+		t.Fatalf("global clash subscription unexpected status=%d body=%s", globalClash.Code, globalClash.Body.String())
+	}
+	invalidClashProfile := performJSON(handler, http.MethodGet,
+		"/sub/"+subscriptionPaths["token"]+"?format=clash&profile=invalid", nil, "", "")
+	assertAPIError(t, invalidClashProfile, http.StatusBadRequest, "unsupported_profile")
 	invalidSubscription := performJSON(handler, http.MethodGet,
 		"/sub/not-the-current-token?format=clash", nil, "", "")
 	if invalidSubscription.Code != http.StatusNotFound ||

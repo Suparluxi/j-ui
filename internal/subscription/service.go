@@ -105,7 +105,16 @@ func (s *Service) ClientURI(ctx context.Context, nodeID, clientID int64) (string
 	return "", problem.New(problem.NotFound, "not_found", "client not found", sql.ErrNoRows)
 }
 
+const (
+	ClashProfileSplit  = "split"
+	ClashProfileGlobal = "global"
+)
+
 func (s *Service) Render(ctx context.Context, token, format string) ([]byte, string, error) {
+	return s.RenderWithProfile(ctx, token, format, "")
+}
+
+func (s *Service) RenderWithProfile(ctx context.Context, token, format, profile string) ([]byte, string, error) {
 	user, err := s.store.UserByTokenHash(ctx, secure.HashToken(token))
 	if err != nil {
 		return nil, "", err
@@ -122,7 +131,8 @@ func (s *Service) Render(ctx context.Context, token, format string) ([]byte, str
 	case "", "base64", "v2rayn", "shadowrocket":
 		return renderURIList(items, format), "text/plain; charset=utf-8", nil
 	case "clash":
-		body, err := Clash(items)
+		managementHost, _ := s.store.Setting(ctx, "management_host")
+		body, err := ClashWithProfile(items, profile, publicHost, managementHost)
 		return body, "application/yaml; charset=utf-8", err
 	case "singbox":
 		body, err := SingBox(items)
@@ -133,6 +143,10 @@ func (s *Service) Render(ctx context.Context, token, format string) ([]byte, str
 }
 
 func (s *Service) Preview(ctx context.Context, format string) (Preview, error) {
+	return s.PreviewWithProfile(ctx, format, "")
+}
+
+func (s *Service) PreviewWithProfile(ctx context.Context, format, profile string) (Preview, error) {
 	if format == "" {
 		format = "base64"
 	}
@@ -140,7 +154,7 @@ func (s *Service) Preview(ctx context.Context, format string) (Preview, error) {
 	if err != nil {
 		return Preview{}, err
 	}
-	body, _, err := s.Render(ctx, token, format)
+	body, _, err := s.RenderWithProfile(ctx, token, format, profile)
 	if err != nil {
 		return Preview{}, err
 	}
@@ -334,6 +348,19 @@ func URI(node model.Node, client model.Client, host string) (string, error) {
 }
 
 func Clash(items []item) ([]byte, error) {
+	return ClashWithProfile(items, ClashProfileSplit)
+}
+
+func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) ([]byte, error) {
+	profile = strings.ToLower(strings.TrimSpace(profile))
+	switch profile {
+	case "", ClashProfileSplit:
+		profile = ClashProfileSplit
+	case ClashProfileGlobal:
+	default:
+		return nil, problem.New(problem.Validation, "unsupported_profile", "unsupported subscription profile", nil)
+	}
+
 	proxies := make([]map[string]any, 0, len(items))
 	names := make([]string, 0, len(items))
 	nameCounts := make(map[string]int)
@@ -367,19 +394,179 @@ func Clash(items []item) ([]byte, error) {
 	if len(autoNames) == 0 {
 		autoNames = []string{"DIRECT"}
 	}
-	document := map[string]any{
-		"mixed-port":     7890,
-		"mode":           "rule",
-		"unified-delay":  true,
-		"tcp-concurrent": true,
-		"proxies":        proxies,
-		"proxy-groups": []map[string]any{
-			{"name": "PROXY", "type": "select", "proxies": append([]string{"AUTO"}, names...)},
-			{"name": "AUTO", "type": "url-test", "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50, "proxies": autoNames},
+	selectProxies := append(append([]string{"AUTO"}, names...), "DIRECT")
+	proxyGroups := []map[string]any{
+		{"name": "PROXY", "type": "select", "proxies": selectProxies},
+		{
+			"name":      "AUTO",
+			"type":      "url-test",
+			"url":       "https://www.gstatic.com/generate_204",
+			"interval":  300,
+			"tolerance": 50,
+			"lazy":      true,
+			"proxies":   autoNames,
 		},
-		"rules": []string{"MATCH,PROXY"},
+	}
+
+	if profile == ClashProfileGlobal {
+		document := map[string]any{
+			"mixed-port":     7890,
+			"mode":           "rule",
+			"unified-delay":  true,
+			"tcp-concurrent": true,
+			"proxies":        proxies,
+			"proxy-groups":   proxyGroups,
+			"rules":          []string{"MATCH,PROXY"},
+		}
+		return yaml.Marshal(document)
+	}
+
+	directRules, fakeIPDomains := collectDirectHosts(items, extraDirectHosts)
+	fakeIPFilter := append([]string{"*.lan", "*.local"}, fakeIPDomains...)
+	fakeIPFilter = append(fakeIPFilter,
+		"time.*.com",
+		"time.*.gov",
+		"time.*.edu.cn",
+		"time.*.apple.com",
+		"ntp.*.com",
+		"+.pool.ntp.org",
+		"+.ntp.org.cn",
+		"+.stun.*.*",
+		"+.stun.*.*.*",
+		"localhost.ptlogin2.qq.com",
+		"localhost.sec.qq.com",
+		"+.msftconnecttest.com",
+		"+.msftncsi.com",
+		"dns.msftncsi.com",
+		"geosite:private",
+		"geosite:cn",
+	)
+
+	rules := append(directRules,
+		"GEOSITE,private,DIRECT",
+		"GEOIP,LAN,DIRECT,no-resolve",
+		"GEOSITE,category-ads-all,REJECT",
+		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT-DROP",
+		"GEOSITE,category-ai-!cn,PROXY",
+		"GEOSITE,geolocation-!cn,PROXY",
+		"GEOSITE,cn,DIRECT",
+		"GEOIP,CN,DIRECT",
+		"MATCH,PROXY",
+	)
+
+	document := map[string]any{
+		"mixed-port":          7890,
+		"allow-lan":           false,
+		"mode":                "rule",
+		"log-level":           "warning",
+		"ipv6":                false,
+		"unified-delay":       true,
+		"tcp-concurrent":      true,
+		"keep-alive-idle":     15,
+		"keep-alive-interval": 30,
+		"profile": map[string]any{
+			"store-selected": true,
+			"store-fake-ip":  true,
+		},
+		"sniffer": map[string]any{
+			"enable":               true,
+			"force-dns-mapping":    true,
+			"parse-pure-ip":        true,
+			"override-destination": true,
+			"sniff": map[string]any{
+				"HTTP": map[string]any{
+					"ports":                []any{80, "8080-8880"},
+					"override-destination": true,
+				},
+				"TLS":  map[string]any{"ports": []any{443, 8443}},
+				"QUIC": map[string]any{"ports": []any{443, 8443}},
+			},
+			"skip-domain": []string{"Mijia Cloud", "+.push.apple.com"},
+		},
+		"dns": map[string]any{
+			"enable":         true,
+			"ipv6":           false,
+			"respect-rules":  false,
+			"enhanced-mode":  "fake-ip",
+			"fake-ip-range":  "198.18.0.1/16",
+			"fake-ip-ttl":    60,
+			"fake-ip-filter": fakeIPFilter,
+			"default-nameserver": []string{
+				"223.5.5.5",
+				"119.29.29.29",
+			},
+			"proxy-server-nameserver": []string{
+				"https://dns.alidns.com/dns-query",
+				"https://doh.pub/dns-query",
+			},
+			"nameserver": []string{
+				"https://1.1.1.1/dns-query#PROXY",
+				"https://8.8.8.8/dns-query#PROXY",
+			},
+			"nameserver-policy": map[string]any{
+				"geosite:cn,private": []string{
+					"https://dns.alidns.com/dns-query",
+					"https://doh.pub/dns-query",
+				},
+			},
+		},
+		"tun": map[string]any{
+			"enable":                true,
+			"stack":                 "mixed",
+			"auto-route":            true,
+			"strict-route":          true,
+			"auto-detect-interface": true,
+			"dns-hijack": []string{
+				"any:53",
+				"tcp://any:53",
+			},
+		},
+		"proxies":      proxies,
+		"proxy-groups": proxyGroups,
+		"rules":        rules,
 	}
 	return yaml.Marshal(document)
+}
+
+func collectDirectHosts(items []item, extraHosts []string) ([]string, []string) {
+	seen := make(map[string]struct{})
+	var directRules []string
+	var fakeIPDomains []string
+	addHost := func(raw string) {
+		host := strings.TrimSpace(raw)
+		if host == "" {
+			return
+		}
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
+		host = strings.Trim(host, "[]")
+		if host == "" {
+			return
+		}
+		key := strings.ToLower(host)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		if ip := net.ParseIP(host); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				directRules = append(directRules, "IP-CIDR,"+ip4.String()+"/32,DIRECT,no-resolve")
+			} else {
+				directRules = append(directRules, "IP-CIDR6,"+ip.String()+"/128,DIRECT,no-resolve")
+			}
+			return
+		}
+		directRules = append(directRules, "DOMAIN-SUFFIX,"+key+",DIRECT")
+		fakeIPDomains = append(fakeIPDomains, "+."+key)
+	}
+	for _, host := range extraHosts {
+		addHost(host)
+	}
+	for _, item := range items {
+		addHost(item.host)
+	}
+	return directRules, fakeIPDomains
 }
 
 func supportsClash(protocol string) bool {

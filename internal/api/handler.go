@@ -1676,6 +1676,7 @@ func (h *Handler) subscriptionInfo(w http.ResponseWriter, r *http.Request) {
 		"v2rayNPath":       "/sub/" + token + "?format=v2rayn",
 		"shadowrocketPath": "/sub/" + token + "?format=shadowrocket",
 		"clashPath":        "/sub/" + token + "?format=clash",
+		"clashGlobalPath":  "/sub/" + token + "?format=clash&profile=global",
 		"singBoxPath":      "/sub/" + token + "?format=singbox",
 	})
 }
@@ -1690,7 +1691,7 @@ func (h *Handler) resetSubscription(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
-	preview, err := h.deps.Subscriptions.Preview(r.Context(), r.URL.Query().Get("format"))
+	preview, err := h.deps.Subscriptions.PreviewWithProfile(r.Context(), r.URL.Query().Get("format"), r.URL.Query().Get("profile"))
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -1704,7 +1705,9 @@ func (h *Handler) renderSubscription(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "订阅不存在", nil)
 		return
 	}
-	body, contentType, err := h.deps.Subscriptions.Render(r.Context(), token, r.URL.Query().Get("format"))
+	format := r.URL.Query().Get("format")
+	profile := r.URL.Query().Get("profile")
+	body, contentType, err := h.deps.Subscriptions.RenderWithProfile(r.Context(), token, format, profile)
 	if err != nil {
 		if database.IsNotFound(err) {
 			writeError(w, http.StatusNotFound, "not_found", "订阅不存在", nil)
@@ -1715,11 +1718,15 @@ func (h *Handler) renderSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	filename := "j-ui-subscription.txt"
-	if r.URL.Query().Get("format") == "clash" {
-		filename = "j-ui-subscription.yaml"
-	} else if r.URL.Query().Get("format") == "singbox" {
+	if format == "clash" {
+		if strings.EqualFold(strings.TrimSpace(profile), subscription.ClashProfileGlobal) {
+			filename = "j-ui-subscription-global.yaml"
+		} else {
+			filename = "j-ui-subscription.yaml"
+		}
+	} else if format == "singbox" {
 		filename = "j-ui-subscription.json"
-	} else if format := r.URL.Query().Get("format"); format == "v2rayn" || format == "shadowrocket" {
+	} else if format == "v2rayn" || format == "shadowrocket" {
 		filename = "j-ui-" + format + ".txt"
 	}
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)

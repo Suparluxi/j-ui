@@ -124,6 +124,7 @@ describe("App bootstrap", () => {
           v2rayNPath: "/sub/token?format=v2rayn",
           shadowrocketPath: "/sub/token?format=shadowrocket",
           clashPath: "/sub/token?format=clash",
+          clashGlobalPath: "/sub/token?format=clash&profile=global",
           singBoxPath: "/sub/token?format=singbox"
         });
       case "/api/v1/system/info":
@@ -318,6 +319,18 @@ describe("App bootstrap", () => {
       new URL("/sub/token?format=clash", location.origin).toString(),
       new URL("/sub/token?format=singbox", location.origin).toString()
     ]);
+    const clashProfileButtons = Array.from(linkModal?.querySelectorAll<HTMLButtonElement>(".clash-profile-tabs button") ?? []);
+    expect(clashProfileButtons).toHaveLength(2);
+    clashProfileButtons[1]?.click();
+    await nextTick();
+    expect(Array.from(linkModal?.querySelectorAll("code") ?? []).map(element => element.textContent)[3]).toBe(
+      new URL("/sub/token?format=clash&profile=global", location.origin).toString()
+    );
+    clashProfileButtons[0]?.click();
+    await nextTick();
+    expect(Array.from(linkModal?.querySelectorAll("code") ?? []).map(element => element.textContent)[3]).toBe(
+      new URL("/sub/token?format=clash", location.origin).toString()
+    );
     const copyButton = linkModal?.querySelector<HTMLButtonElement>(".copy-field button");
     copyButton?.click();
     await settle();

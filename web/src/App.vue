@@ -78,6 +78,7 @@ interface ResidentialNodeJob {
   error?: ApiError;
 }
 type SubscriptionFormat = "base64" | "v2rayn" | "shadowrocket" | "clash" | "singbox";
+type ClashSubscriptionProfile = "split" | "global";
 type Language = "zh-CN" | "en";
 interface SubscriptionInfo {
   token: string;
@@ -85,6 +86,7 @@ interface SubscriptionInfo {
   v2rayNPath: string;
   shadowrocketPath: string;
   clashPath: string;
+  clashGlobalPath?: string;
   singBoxPath: string;
 }
 interface Status {
@@ -114,6 +116,7 @@ const showLogs = ref(false);
 const showSubscriptionLinks = ref(false);
 const showSubscriptionQR = ref(false);
 const qrSubscriptionFormat = ref<SubscriptionFormat>("base64");
+const clashSubscriptionProfile = ref<ClashSubscriptionProfile>("split");
 const login = reactive({ username: "", password: "" });
 const serverName = ref("");
 const serverNameDraft = ref("");
@@ -268,7 +271,14 @@ const subscriptionProfiles = computed<Array<{
   { format: "base64", icon: "🔗", label: tr("普通订阅", "Standard"), description: tr("包含所有可导出的节点订阅链接", "Contains all exportable node links") },
   { format: "v2rayn", icon: "🪟", label: "v2rayN", description: tr("适用于 Windows 版 v2rayN", "For v2rayN on Windows") },
   { format: "shadowrocket", icon: "🚀", label: "Shadowrocket", description: tr("适用于 iPhone、iPad 和 macOS", "For iPhone, iPad, and macOS") },
-  { format: "clash", icon: "🧷", label: "Clash", description: tr("Mihomo / Clash YAML 配置", "Mihomo / Clash YAML configuration") },
+  {
+    format: "clash",
+    icon: "🧷",
+    label: "Clash",
+    description: clashSubscriptionProfile.value === "global"
+      ? tr("Mihomo / Clash 极简全局配置", "Mihomo / Clash minimal global YAML")
+      : tr("Mihomo / FlClash 防 DNS 泄露分流配置", "Mihomo / FlClash anti-DNS-leak split YAML")
+  },
   { format: "singbox", icon: "📦", label: "sing-box", description: tr("sing-box JSON 配置", "sing-box JSON configuration") }
 ]);
 const countryCode = computed(() => String(systemInfo.value.countryCode || "").toUpperCase());
@@ -1071,11 +1081,14 @@ function absoluteURL(value: string) {
 
 function subscriptionURL(format: SubscriptionFormat) {
   if (!subscription.value) return "";
+  const clashPath = clashSubscriptionProfile.value === "global"
+    ? (subscription.value.clashGlobalPath || `${subscription.value.clashPath}&profile=global`)
+    : subscription.value.clashPath;
   const paths: Record<SubscriptionFormat, string> = {
     base64: subscription.value.base64Path,
     v2rayn: subscription.value.v2rayNPath,
     shadowrocket: subscription.value.shadowrocketPath,
-    clash: subscription.value.clashPath,
+    clash: clashPath,
     singbox: subscription.value.singBoxPath
   };
   return absoluteURL(paths[format]);
@@ -1600,6 +1613,10 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
       <div class="subscription-link-list">
         <article v-for="profile in subscriptionProfiles" :key="profile.format" class="subscription-link-item">
           <div><strong><span aria-hidden="true">{{ profile.icon }}</span>{{ profile.label }}</strong><small>{{ profile.description }}</small></div>
+          <div v-if="profile.format === 'clash'" class="clash-profile-tabs" :aria-label="tr('Clash 订阅模式', 'Clash subscription profile')">
+            <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="clashSubscriptionProfile = 'split'">{{ tr("智能分流防泄露", "Anti-leak Split") }}</button>
+            <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="clashSubscriptionProfile = 'global'">{{ tr("全局极简", "Minimal Global") }}</button>
+          </div>
           <div class="copy-field"><code>{{ subscriptionURL(profile.format) }}</code><button type="button" :class="{ copied: copiedSubscriptionFormat === profile.format }" aria-live="polite" @click="copySubscription(profile.format)">{{ copiedSubscriptionFormat === profile.format ? tr("已复制 ✓", "Copied ✓") : tr("复制", "Copy") }}</button></div>
         </article>
       </div>
@@ -1616,6 +1633,10 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
       <p>{{ tr("二维码仅在当前浏览器本地生成，不会把订阅 Token 发送给第三方。", "QR codes are generated locally in this browser. Subscription tokens are never sent to third parties.") }}</p>
       <div class="qr-format-tabs" :aria-label="tr('二维码订阅格式', 'QR subscription format')">
         <button v-for="profile in subscriptionProfiles" :key="profile.format" type="button" :class="{ active: qrSubscriptionFormat === profile.format }" @click="qrSubscriptionFormat = profile.format">{{ profile.icon }} {{ profile.label }}</button>
+      </div>
+      <div v-if="qrSubscriptionFormat === 'clash'" class="clash-profile-tabs qr-clash-profile-tabs" :aria-label="tr('Clash 二维码模式', 'Clash QR profile')">
+        <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="clashSubscriptionProfile = 'split'">{{ tr("智能分流防泄露", "Anti-leak Split") }}</button>
+        <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="clashSubscriptionProfile = 'global'">{{ tr("全局极简", "Minimal Global") }}</button>
       </div>
       <div class="qr-code-surface">
         <QrcodeVue :value="subscriptionURL(qrSubscriptionFormat)" :size="240" level="M" render-as="svg" background="#ffffff" foreground="#111827"/>

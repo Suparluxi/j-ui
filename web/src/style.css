@@ -395,6 +395,14 @@ input:focus, select:focus { border-color: #818cf8; background-color: #fff; box-s
 .subscription-link-item > div:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 18px; }
 .subscription-link-item strong { display: inline-flex; align-items: center; gap: 8px; color: #334155; }
 .subscription-link-item small { color: #94a3b8; text-align: right; }
+.clash-profile-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.clash-profile-tabs button {
+  padding: 5px 10px; color: #64748b; border: 0; border-radius: 10px;
+  background: transparent; font-size: 12px; font-weight: 700;
+}
+.clash-profile-tabs button:hover { color: #334155; background: #f1f5f9; }
+.clash-profile-tabs button.active { color: #4f46e5; background: #eef2ff; }
+.qr-clash-profile-tabs { justify-content: center; margin: -6px 0 16px; }
 .subscription-link-item .copy-field { margin-top: 10px; }
 .subscription-reset-button { display: block; margin: 18px 0 0 auto; }
 .qr-backdrop { z-index: 45; }
@@ -594,6 +602,9 @@ html[data-theme="dark"] .bar,
 html[data-theme="dark"] .bar::-webkit-progress-bar { background: #334155; }
 html[data-theme="dark"] .qr-format-tabs button { color: #cbd5e1; }
 html[data-theme="dark"] .qr-format-tabs button.active { color: #c7d2fe; background: rgba(79, 70, 229, .24); }
+html[data-theme="dark"] .clash-profile-tabs button { color: #94a3b8; }
+html[data-theme="dark"] .clash-profile-tabs button:hover { color: #e2e8f0; background: rgba(51, 65, 85, .55); }
+html[data-theme="dark"] .clash-profile-tabs button.active { color: #c7d2fe; background: rgba(79, 70, 229, .24); }
 html[data-theme="dark"] .subscription-qr-modal > p { color: #a8b3c5; }
 html[data-theme="dark"] .alert.success { color: #6ee7b7; border-color: #065f46; background: rgba(6, 78, 59, .45); }
 html[data-theme="dark"] .alert.error { color: #fda4af; border-color: #881337; background: rgba(76, 5, 25, .5); }

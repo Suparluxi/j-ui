@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Suparluxi/j-ui/internal/model"
+	"gopkg.in/yaml.v3"
 )
 
 func TestURIHandlesIPv6AndEscaping(t *testing.T) {
@@ -153,8 +154,14 @@ func TestDefaultClientNameIsNotAppended(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var parsedClash struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal(body, &parsedClash); err != nil {
+		t.Fatal(err)
+	}
 	value := string(body)
-	if strings.Contains(value, "default") || !strings.Contains(value, "J-UI丨TUIC_9902") ||
+	if len(parsedClash.Proxies) != 1 || parsedClash.Proxies[0]["name"] != "J-UI丨TUIC_9902" ||
 		!strings.Contains(value, "udp-relay-mode: native") || !strings.Contains(value, "- h3") {
 		t.Fatalf("unexpected Mihomo output:\n%s", body)
 	}
@@ -315,16 +322,18 @@ func TestClashWithMihomo(t *testing.T) {
 	duplicate.node.ID = 100
 	duplicate.client.ID = 100
 	items = append(items, duplicate)
-	body, err := Clash(items)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if output, err := exec.Command(binary, "-t", "-f", path).CombinedOutput(); err != nil {
-		t.Fatalf("mihomo validation failed: %v\n%s\nConfig:\n%s", err, output, body)
+	for _, profile := range []string{ClashProfileSplit, ClashProfileGlobal} {
+		body, err := ClashWithProfile(items, profile, "example.com", "203.0.113.10")
+		if err != nil {
+			t.Fatalf("profile %s: %v", profile, err)
+		}
+		path := filepath.Join(t.TempDir(), "config-"+profile+".yaml")
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "-t", "-f", path).CombinedOutput(); err != nil {
+			t.Fatalf("mihomo validation failed for %s: %v\n%s\nConfig:\n%s", profile, err, output, body)
+		}
 	}
 }
 
@@ -494,5 +503,113 @@ func TestNetworkOptimizationsInSubscriptions(t *testing.T) {
 		if !strings.Contains(sbText, want) {
 			t.Fatalf("sing-box subscription missing %q:\n%s", want, sbText)
 		}
+	}
+}
+
+func TestClashProfilesSupportAntiLeakSplitAndGlobal(t *testing.T) {
+	items := []item{
+		{
+			host: "203.0.113.10",
+			node: model.Node{
+				ID: 1, Name: "SG-REALITY", Protocol: model.ProtocolVLESSReality, Port: 8881,
+				Settings: map[string]any{"server_name": "www.visa.com.sg", "public_key": "pub", "short_id": "abcd"},
+			},
+			client: model.Client{
+				ID: 1, Name: "default",
+				Credential: map[string]any{"uuid": "00000000-0000-4000-8000-000000000000", "flow": "xtls-rprx-vision"},
+			},
+		},
+		{
+			host: "2001:db8::10",
+			node: model.Node{
+				ID: 2, Name: "SG-HY2", Protocol: model.ProtocolHysteria2, Port: 8882,
+				Settings: map[string]any{"server_name": "sg.example.com"},
+			},
+			client: model.Client{
+				ID: 2, Name: "default",
+				Credential: map[string]any{"password": "secret"},
+			},
+		},
+	}
+
+	splitBody, err := ClashWithProfile(items, "", "203.0.113.10", "panel.example.com:8443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var splitDoc struct {
+		DNS     map[string]any   `yaml:"dns"`
+		TUN     map[string]any   `yaml:"tun"`
+		Sniffer map[string]any   `yaml:"sniffer"`
+		Groups  []map[string]any `yaml:"proxy-groups"`
+		Rules   []string         `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(splitBody, &splitDoc); err != nil {
+		t.Fatal(err)
+	}
+	splitText := string(splitBody)
+	for _, want := range []string{
+		"enhanced-mode: fake-ip",
+		"fake-ip-ttl: 60",
+		"https://1.1.1.1/dns-query#PROXY",
+		"https://8.8.8.8/dns-query#PROXY",
+		"geosite:cn,private:",
+		"+.panel.example.com",
+		"strict-route: true",
+		"tcp://any:53",
+		"override-destination: true",
+		"lazy: true",
+	} {
+		if !strings.Contains(splitText, want) {
+			t.Fatalf("split Clash YAML missing %q:\n%s", want, splitText)
+		}
+	}
+	wantRules := []string{
+		"IP-CIDR,203.0.113.10/32,DIRECT,no-resolve",
+		"DOMAIN-SUFFIX,panel.example.com,DIRECT",
+		"IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve",
+		"GEOSITE,private,DIRECT",
+		"GEOIP,LAN,DIRECT,no-resolve",
+		"GEOSITE,category-ads-all,REJECT",
+		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT-DROP",
+		"GEOSITE,category-ai-!cn,PROXY",
+		"GEOSITE,geolocation-!cn,PROXY",
+		"GEOSITE,cn,DIRECT",
+		"GEOIP,CN,DIRECT",
+		"MATCH,PROXY",
+	}
+	if len(splitDoc.Rules) != len(wantRules) {
+		t.Fatalf("split rules count = %d, want %d: %#v", len(splitDoc.Rules), len(wantRules), splitDoc.Rules)
+	}
+	for i, want := range wantRules {
+		if splitDoc.Rules[i] != want {
+			t.Fatalf("rule[%d] = %q, want %q", i, splitDoc.Rules[i], want)
+		}
+	}
+	if splitDoc.TUN["strict-route"] != true || splitDoc.Sniffer["enable"] != true || splitDoc.DNS["enable"] != true {
+		t.Fatalf("expected dns/tun/sniffer enabled in split profile:\n%s", splitText)
+	}
+
+	globalBody, err := ClashWithProfile(items, ClashProfileGlobal, "203.0.113.10", "panel.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var globalDoc struct {
+		DNS     map[string]any `yaml:"dns"`
+		TUN     map[string]any `yaml:"tun"`
+		Sniffer map[string]any `yaml:"sniffer"`
+		Rules   []string       `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(globalBody, &globalDoc); err != nil {
+		t.Fatal(err)
+	}
+	if len(globalDoc.DNS) != 0 || len(globalDoc.TUN) != 0 || len(globalDoc.Sniffer) != 0 {
+		t.Fatalf("global profile should not force dns/tun/sniffer:\n%s", globalBody)
+	}
+	if len(globalDoc.Rules) != 1 || globalDoc.Rules[0] != "MATCH,PROXY" {
+		t.Fatalf("global rules = %#v, want [MATCH,PROXY]", globalDoc.Rules)
+	}
+
+	if _, err := ClashWithProfile(items, "invalid"); err == nil {
+		t.Fatalf("expected error for unsupported Clash profile")
 	}
 }
