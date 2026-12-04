@@ -446,7 +446,7 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 		"GEOSITE,private,DIRECT",
 		"GEOIP,LAN,DIRECT,no-resolve",
 		"GEOSITE,category-ads-all,REJECT",
-		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT-DROP",
+		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
 		"GEOSITE,category-ai-!cn,PROXY",
 		"GEOSITE,geolocation-!cn,PROXY",
 		"GEOSITE,cn,DIRECT",

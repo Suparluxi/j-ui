@@ -79,3 +79,84 @@ printf key >"$TEST_LETSENCRYPT/live/$host/privkey.pem"
 		})
 	}
 }
+
+func TestSSLScriptRenewOnlyRestartsServicesViaDeployHook(t *testing.T) {
+	for _, renewed := range []bool{false, true} {
+		name := "no-renewal"
+		if renewed {
+			name = "renewed"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			script, err := os.ReadFile("ssl.sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rewritten := string(script)
+			for old, replacement := range map[string]string{
+				"/opt/j-ui/certbot":                      filepath.Join(root, "opt/j-ui/certbot"),
+				"/usr/local/bin/j-ui":                    filepath.Join(root, "usr/local/bin/j-ui"),
+				"/etc/letsencrypt":                       filepath.Join(root, "etc/letsencrypt"),
+				"/etc/j-ui":                              filepath.Join(root, "etc/j-ui"),
+				"if [[ ${EUID:-$(id -u)} -ne 0 ]]; then": "if false; then",
+			} {
+				rewritten = strings.ReplaceAll(rewritten, old, replacement)
+			}
+			scriptPath := filepath.Join(root, "ssl.sh")
+			writeFixtureFile(t, scriptPath, rewritten, 0o700)
+			logPath := filepath.Join(root, "commands.log")
+			fakeBin := filepath.Join(root, "fake-bin")
+			writeFixtureFile(t, filepath.Join(fakeBin, "systemctl"), `#!/bin/sh
+printf 'systemctl %s\n' "$*" >>"$TEST_LOG"
+exit 0
+`, 0o755)
+			writeFixtureFile(t, filepath.Join(root, "usr/local/bin/j-ui"), `#!/bin/sh
+printf 'j-ui %s\n' "$*" >>"$TEST_LOG"
+exit 0
+`, 0o755)
+			writeFixtureFile(t, filepath.Join(root, "opt/j-ui/certbot/bin/certbot"), `#!/bin/sh
+printf 'certbot %s\n' "$*" >>"$TEST_LOG"
+deploy_hook=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --deploy-hook) deploy_hook="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "${TEST_RENEWED:-0}" = "1" ] && [ -n "$deploy_hook" ]; then
+  sh -c "$deploy_hook"
+fi
+`, 0o755)
+
+			renewFlag := "0"
+			if renewed {
+				renewFlag = "1"
+			}
+			command := exec.Command("bash", scriptPath, "--renew")
+			command.Env = append(os.Environ(),
+				"TEST_LOG="+logPath,
+				"TEST_RENEWED="+renewFlag,
+				"PATH="+fakeBin+":"+os.Getenv("PATH"),
+			)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("ssl --renew failed: %v\n%s", err, output)
+			}
+			logBytes, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logText := string(logBytes)
+			if !strings.Contains(logText, "--deploy-hook "+scriptPath+" --deploy-hook") {
+				t.Fatalf("certbot renew missing deploy-hook:\n%s", logText)
+			}
+			restartedSingBox := strings.Contains(logText, "systemctl try-restart j-ui-sing-box.service")
+			restartedJUI := strings.Contains(logText, "systemctl try-restart j-ui.service")
+			if renewed && (!restartedSingBox || !restartedJUI) {
+				t.Fatalf("expected services to restart when renewed:\n%s", logText)
+			}
+			if !renewed && (restartedSingBox || restartedJUI) {
+				t.Fatalf("services must not restart when no certificate was renewed:\n%s", logText)
+			}
+		})
+	}
+}

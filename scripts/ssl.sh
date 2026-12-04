@@ -39,12 +39,17 @@ if [[ ! -x "$certbot" ]]; then
   exit 1
 fi
 
-if [[ "${1:-}" == "--renew" ]]; then
-  /usr/local/bin/j-ui ensure-acme-firewall >/dev/null
-  firewall_opened=1
-  "$certbot" renew --quiet
+if [[ "${1:-}" == "--deploy-hook" ]]; then
   systemctl try-restart j-ui-sing-box.service >/dev/null 2>&1 || true
   systemctl try-restart j-ui.service >/dev/null 2>&1 || true
+  exit 0
+fi
+
+if [[ "${1:-}" == "--renew" ]]; then
+  script_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  /usr/local/bin/j-ui ensure-acme-firewall >/dev/null
+  firewall_opened=1
+  "$certbot" renew --quiet --deploy-hook "${script_path} --deploy-hook"
   exit 0
 fi
 
