@@ -448,6 +448,12 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 		"GEOSITE,category-ads-all,REJECT",
 		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
 		"GEOSITE,category-ai-!cn,PROXY",
+		"GEOSITE,google-play,PROXY",
+		"GEOSITE,google-cn,PROXY",
+		"DOMAIN-SUFFIX,googleapis.cn,PROXY",
+		"DOMAIN-SUFFIX,xn--ngstr-lra8j.com,PROXY",
+		"DOMAIN-SUFFIX,gvt1.com,PROXY",
+		"DOMAIN-SUFFIX,gvt2.com,PROXY",
 		"GEOSITE,geolocation-!cn,PROXY",
 		"GEOSITE,cn,DIRECT",
 		"GEOIP,CN,DIRECT",
@@ -504,6 +510,10 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 				"https://8.8.8.8/dns-query#PROXY",
 			},
 			"nameserver-policy": map[string]any{
+				"+.googleapis.cn,+.xn--ngstr-lra8j.com,+.gvt1.com,+.gvt2.com": []string{
+					"https://1.1.1.1/dns-query#PROXY",
+					"https://8.8.8.8/dns-query#PROXY",
+				},
 				"geosite:cn,private": []string{
 					"https://dns.alidns.com/dns-query",
 					"https://doh.pub/dns-query",
