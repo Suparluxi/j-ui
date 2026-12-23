@@ -438,6 +438,10 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 		"+.msftconnecttest.com",
 		"+.msftncsi.com",
 		"dns.msftncsi.com",
+		"+.snssdk.com",
+		"+.qishui.com",
+		"+.bdurl.net",
+		"+.zijieapi.com",
 		"geosite:private",
 		"geosite:cn",
 	)
@@ -445,7 +449,10 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 	rules := append(directRules,
 		"GEOSITE,private,DIRECT",
 		"GEOIP,LAN,DIRECT,no-resolve",
-		"GEOSITE,category-ads-all,REJECT",
+		"DOMAIN-SUFFIX,snssdk.com,DIRECT",
+		"DOMAIN-SUFFIX,qishui.com,DIRECT",
+		"DOMAIN-SUFFIX,bdurl.net,DIRECT",
+		"DOMAIN-SUFFIX,zijieapi.com,DIRECT",
 		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
 		"GEOSITE,category-ai-!cn,PROXY",
 		"GEOSITE,google-play,PROXY",
@@ -513,6 +520,10 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 				"+.googleapis.cn,+.xn--ngstr-lra8j.com,+.gvt1.com,+.gvt2.com": []string{
 					"https://1.1.1.1/dns-query#PROXY",
 					"https://8.8.8.8/dns-query#PROXY",
+				},
+				"+.snssdk.com,+.qishui.com,+.bdurl.net,+.zijieapi.com": []string{
+					"https://dns.alidns.com/dns-query",
+					"https://doh.pub/dns-query",
 				},
 				"geosite:cn,private": []string{
 					"https://dns.alidns.com/dns-query",
