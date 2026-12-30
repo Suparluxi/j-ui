@@ -44,43 +44,47 @@ type Outbound struct {
 	UpdatedAt     time.Time  `json:"updatedAt"`
 }
 
-type VPNGateCandidate struct {
-	HostName      string    `json:"hostName"`
-	IP            string    `json:"ip"`
-	Score         int64     `json:"score"`
-	Ping          int       `json:"ping"`
-	Speed         int64     `json:"speed"`
-	CountryLong   string    `json:"countryLong"`
-	CountryShort  string    `json:"countryShort"`
-	NumSessions   int       `json:"numVpnSessions"`
-	Uptime        int64     `json:"uptime"`
-	OpenVPNConfig string    `json:"-"`
-	HasOpenVPN    bool      `json:"hasOpenVpn"`
-	FetchedAt     time.Time `json:"fetchedAt"`
+const (
+	OutboundStrategyAsIs       = "as_is"
+	OutboundStrategyPreferIPv4 = "prefer_ipv4"
+	OutboundStrategyIPv4Only   = "ipv4_only"
+)
+
+func ValidOutboundStrategy(strategy string) bool {
+	switch strategy {
+	case OutboundStrategyAsIs, OutboundStrategyPreferIPv4, OutboundStrategyIPv4Only:
+		return true
+	default:
+		return false
+	}
 }
 
-type VPNGateExit struct {
-	ID                int64      `json:"id"`
-	OutboundID        int64      `json:"outboundId"`
-	Slot              int        `json:"slot"`
-	Name              string     `json:"name"`
-	Country           string     `json:"country"`
-	CandidateHostName string     `json:"candidateHostName,omitempty"`
-	CandidateIP       string     `json:"candidateIp,omitempty"`
-	RemoteProtocol    string     `json:"-"`
-	RemotePort        int        `json:"-"`
-	Namespace         string     `json:"namespace"`
-	LocalAddress      string     `json:"localAddress"`
-	LocalPort         int        `json:"localPort"`
-	Status            string     `json:"status"`
-	ObservedIP        string     `json:"observedIp,omitempty"`
-	LastError         string     `json:"lastError,omitempty"`
-	FailurePolicy     string     `json:"failurePolicy"`
-	Permanent         bool       `json:"permanent"`
-	ExpiresAt         *time.Time `json:"expiresAt,omitempty"`
-	LastCheckedAt     *time.Time `json:"lastCheckedAt,omitempty"`
-	CreatedAt         time.Time  `json:"createdAt"`
-	UpdatedAt         time.Time  `json:"updatedAt"`
+const (
+	TrafficBillingBidirectional = "bidirectional"
+	TrafficBillingUploadOnly    = "upload_only"
+	TrafficBillingMax           = "max"
+)
+
+func ValidTrafficBillingMode(mode string) bool {
+	switch mode {
+	case TrafficBillingBidirectional, TrafficBillingUploadOnly, TrafficBillingMax:
+		return true
+	default:
+		return false
+	}
+}
+
+type TrafficSettings struct {
+	ResetDay         int    `json:"resetDay"`
+	BillingMode      string `json:"billingMode"`
+	QuotaBytes       uint64 `json:"quotaBytes"`
+	CalibrationBytes uint64 `json:"calibrationBytes"`
+}
+
+type SubscriptionRules struct {
+	DirectDomains []string `json:"directDomains"`
+	ProxyDomains  []string `json:"proxyDomains"`
+	BlockQUIC     bool     `json:"blockQuic"`
 }
 
 const (

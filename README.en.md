@@ -20,9 +20,9 @@ Create common Reality, Hysteria2, and TUIC nodes together, or configure Trojan, 
 
 Export standard Base64, v2rayN, Shadowrocket, Mihomo/Clash YAML, and sing-box JSON subscriptions with matching QR codes. There is no need to rebuild the same node list for every client.
 
-### Visible changes with dependable rollback
+### Persistent monthly traffic and native outbound IP strategy
 
-The dashboard brings CPU, memory, disk, network, uptime, node, and sing-box status together. Every node change passes candidate generation, `sing-box check`, atomic replacement, and health checks. Failed deployment restores configuration, database state, and firewall rules.
+The dashboard brings CPU, memory, disk, reboot-safe monthly traffic on the primary interface, uptime, node, and sing-box status together. Traffic counters persist to SQLite every minute with configurable billing reset day, billing mode, monthly quota, and one-click calibration. Native outbound resolution supports `prefer_ipv4` (default), `ipv4_only`, and `as_is` to prevent dual-stack IPv6 drift. Every change passes `sing-box check`, atomic replacement, and health checks with automatic rollback.
 
 ### Fixed-domain Argo as a backup entry
 
@@ -32,13 +32,9 @@ J-UI uses a fixed-domain Cloudflare Tunnel instead of a temporary address that m
 
 ![Fixed-domain Argo path](docs/images/argo/traffic-flow.en.svg)
 
-### Isolated exits that fail closed
+### Static proxy exits and landing routing
 
-Nodes can bind to a manual SOCKS5/HTTP upstream or a temporary VPNGate exit. VPNGate runs inside an independent network namespace with OpenVPN and fail-closed firewall rules. A failed tunnel remains blocked instead of falling back to the VPS route, and expired resources are removed automatically.
-
-Refresh IPs first discovers fallback API addresses from VPNGate's official mirror directory, then requests the primary catalog. Mirrors are used only if the primary times out, returns HTML or invalid CSV, or has no candidates that pass the response check. Directory failures preserve the previous fallback addresses; catalog refresh failures preserve the cached list and return an error.
-
-Refreshed candidates must answer an OpenVPN TCP/UDP initial response probe from this VPS, with bounded concurrency, timeouts, and one UDP retry. Unresponsive, unsafe, or unverifiable configurations are excluded, including configurations that require additional control-channel keys. This check does not prove full VPN authentication, speed, or continued availability. Creating an exit still verifies the complete tunnel and its public exit IP.
+Nodes can bind to a manual SOCKS5 or HTTP CONNECT upstream proxy (such as a static residential or dedicated exit) with pre-creation exit IP verification and encrypted credentials. Bound exits fail closed without falling back to the native VPS route. Dedicated landing routing is also available for targeted rule sets.
 
 ![Isolated upstream exit](docs/images/readme/residential-exit.en.svg)
 
@@ -47,7 +43,6 @@ Refreshed candidates must answer an OpenVPN TCP/UDP initial response probe from 
 - Debian 11/12 or Ubuntu 22.04/24.04
 - Linux `amd64` or `arm64`
 - systemd; at least 1 CPU core and 512 MB RAM recommended
-- TUN, OpenVPN, nftables, and iproute2 for VPNGate exits
 
 Release packages bundle and verify the designated stable sing-box version. Failed upgrades restore the previous core and configuration.
 
@@ -93,7 +88,6 @@ The uninstaller can preserve the database and configuration or remove all J-UI-m
 - Database, instance key, environment files, backups, and Tunnel tokens use restricted file permissions.
 - Cloudflare API Tokens are used only during setup and are not stored in the database or logs.
 - Production deployments should enable HTTPS and restrict cloud firewall or security-group access.
-- VPNGate is a third-party volunteer network; availability, speed, location, and network classification are not guaranteed.
 - Backups contain credentials and the instance key and must be treated as sensitive data.
 
 ## Development and Testing

@@ -30,10 +30,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/firewall"
 	"github.com/Suparluxi/j-ui/internal/model"
 	"github.com/Suparluxi/j-ui/internal/monitor"
-	"github.com/Suparluxi/j-ui/internal/netns"
 	"github.com/Suparluxi/j-ui/internal/secure"
-	"github.com/Suparluxi/j-ui/internal/socksbridge"
-	"github.com/Suparluxi/j-ui/internal/tundns"
 	"github.com/Suparluxi/j-ui/web"
 )
 
@@ -43,7 +40,6 @@ var (
 	systemctlCommand      = runSystemctl
 	verifyStartedServices = startAndVerify
 	cleanupStateFirewall  = cleanupFirewallForState
-	cleanupVPNGateState   = cleanupVPNGateSlots
 	loadRecoveryRules     = firewallRecoveryRulesForState
 	mergeRecoveryRules    = mergeFirewallRecoveryRulesIntoState
 	lifecycleLockPath     = "/run/lock/j-ui-lifecycle.lock"
@@ -114,54 +110,6 @@ func main() {
 
 func runCommand(cfg config.Config, args []string) error {
 	switch args[0] {
-	case "internal-socks-bridge":
-		if len(args) != 2 {
-			return errors.New("invalid internal SOCKS bridge invocation")
-		}
-		bridgeConfig, err := socksbridge.LoadConfig(args[1])
-		if err != nil {
-			return err
-		}
-		signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
-		return socksbridge.Serve(signals, bridgeConfig)
-	case "internal-probe":
-		if len(args) != 2 || (args[1] != "https://api64.ipify.org?format=json" &&
-			args[1] != "https://ifconfig.co/json") {
-			return errors.New("invalid internal probe invocation")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, args[1], nil)
-		if err != nil {
-			return err
-		}
-		transport := &http.Transport{
-			Proxy: nil,
-			DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
-				return tundns.IPv4Dialer().DialContext(ctx, "tcp4", address)
-			},
-			ForceAttemptHTTP2: true,
-		}
-		defer transport.CloseIdleConnections()
-		response, err := (&http.Client{Transport: transport, Timeout: 10 * time.Second}).Do(request)
-		if err != nil {
-			return err
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			return fmt.Errorf("identity probe returned HTTP %d", response.StatusCode)
-		}
-		var body struct {
-			IP string `json:"ip"`
-		}
-		if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&body); err != nil {
-			return err
-		}
-		if net.ParseIP(body.IP) == nil {
-			return errors.New("identity probe returned an invalid IP")
-		}
-		return json.NewEncoder(os.Stdout).Encode(body)
 	case "init":
 		app, err := application.New(context.Background(), cfg)
 		if err != nil {
@@ -267,10 +215,6 @@ func runCommand(cfg config.Config, args []string) error {
 		if err := systemctlCommand("stop", "j-ui.service", singBoxUnit); err != nil {
 			return err
 		}
-		if err := cleanupVPNGateState(context.Background(), cfg); err != nil {
-			_ = systemctlCommand("start", singBoxUnit, "j-ui.service")
-			return fmt.Errorf("clean VPNGate slots before restore: %w", err)
-		}
 		rollbackDirectory, err := os.MkdirTemp("", "j-ui-pre-restore-*")
 		if err != nil {
 			_ = systemctlCommand("start", singBoxUnit, "j-ui.service")
@@ -321,8 +265,6 @@ func runCommand(cfg config.Config, args []string) error {
 		if err := verifyStartedServices(targetCfg); err != nil {
 			_ = systemctlCommand("stop", "j-ui.service", singBoxUnit)
 			targetFirewallErr := cleanupStateFirewall(targetCfg)
-			targetVPNGateErr := cleanupVPNGateState(context.Background(), targetCfg)
-			targetFirewallErr = errors.Join(targetFirewallErr, targetVPNGateErr)
 			recoveryRules, recoveryReadErr := loadRecoveryRules(targetCfg)
 			targetFirewallErr = errors.Join(targetFirewallErr, recoveryReadErr)
 			if rollbackErr := backup.Restore(rollbackArchive, cfg.DataDir, cfg.ConfigDir); rollbackErr != nil {
@@ -407,7 +349,7 @@ func runCommand(cfg config.Config, args []string) error {
 	case "close-acme-firewall":
 		return firewall.CloseManagement(context.Background(), firewall.System{Runner: engine.ExecRunner{}}, filepath.Join(cfg.ConfigDir, "acme-firewall.json"))
 	case "cleanup-vpngate":
-		return cleanupVPNGateSlots(context.Background(), cfg)
+		return nil
 	case "uninstall":
 		return runExternal("/usr/local/lib/j-ui/uninstall.sh")
 	default:
@@ -995,25 +937,6 @@ func normalizeInstallDomain(value string) (string, error) {
 		}
 	}
 	return value, nil
-}
-
-func cleanupVPNGateSlots(ctx context.Context, cfg config.Config) error {
-	if cfg.MockEngine {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	manager, err := netns.New(cfg.DataDir)
-	if err != nil {
-		return err
-	}
-	var failures []error
-	for slot := 1; slot <= 5; slot++ {
-		if err := manager.Stop(ctx, model.VPNGateExit{Slot: slot}); err != nil {
-			failures = append(failures, fmt.Errorf("slot %d: %w", slot, err))
-		}
-	}
-	return errors.Join(failures...)
 }
 
 func cleanupFirewallForState(cfg config.Config) error {

@@ -673,7 +673,7 @@ esac
 
 i18n installing_dependencies
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl iproute2 jq kmod nftables openvpn openssl procps python3-venv tar util-linux
+DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl iproute2 jq kmod nftables openssl procps python3-venv tar util-linux
 temporary_directory="$(mktemp -d /tmp/j-ui-install.XXXXXX)"
 version="${JUI_VERSION:-}"
 if [[ -z "$version" ]]; then
@@ -881,7 +881,7 @@ esac
 if [[ -c /dev/net/tun ]]; then
   tun_status="available"
 else
-  tun_status="unavailable (VPNGate exits will remain disabled until /dev/net/tun is available)"
+  tun_status="unavailable"
 fi
 previous_default_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
 previous_congestion_control="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"

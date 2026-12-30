@@ -106,9 +106,112 @@ func (s *Service) ClientURI(ctx context.Context, nodeID, clientID int64) (string
 }
 
 const (
-	ClashProfileSplit  = "split"
-	ClashProfileGlobal = "global"
+	ClashProfileSplit           = "split"
+	ClashProfileGlobal          = "global"
+	SubscriptionRulesSettingKey = "subscription_rules"
+	maxCustomRuleDomains        = 200
 )
+
+func DefaultSubscriptionRules() model.SubscriptionRules {
+	return model.SubscriptionRules{
+		DirectDomains: []string{},
+		ProxyDomains:  []string{},
+		BlockQUIC:     true,
+	}
+}
+
+func NormalizeSubscriptionRules(input model.SubscriptionRules) (model.SubscriptionRules, error) {
+	direct, err := normalizeDomainList(input.DirectDomains, "directDomains")
+	if err != nil {
+		return model.SubscriptionRules{}, err
+	}
+	proxy, err := normalizeDomainList(input.ProxyDomains, "proxyDomains")
+	if err != nil {
+		return model.SubscriptionRules{}, err
+	}
+	return model.SubscriptionRules{
+		DirectDomains: direct,
+		ProxyDomains:  proxy,
+		BlockQUIC:     input.BlockQUIC,
+	}, nil
+}
+
+func normalizeDomainList(values []string, field string) ([]string, error) {
+	if len(values) > maxCustomRuleDomains {
+		return nil, problem.New(problem.Validation, "validation_failed",
+			fmt.Sprintf("%s 最多支持 %d 条域名规则", field, maxCustomRuleDomains), nil)
+	}
+	seen := make(map[string]bool, len(values))
+	result := make([]string, 0, len(values))
+	for _, raw := range values {
+		cleaned := strings.ToLower(strings.TrimSpace(raw))
+		cleaned = strings.TrimPrefix(cleaned, "+.")
+		cleaned = strings.TrimPrefix(cleaned, "*.")
+		cleaned = strings.TrimPrefix(cleaned, ".")
+		cleaned = strings.TrimSuffix(cleaned, ".")
+		if cleaned == "" {
+			continue
+		}
+		if !validRuleDomain(cleaned) {
+			return nil, problem.New(problem.Validation, "validation_failed",
+				fmt.Sprintf("域名格式无效：%s", raw), nil)
+		}
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			result = append(result, cleaned)
+		}
+	}
+	return result, nil
+}
+
+func validRuleDomain(domain string) bool {
+	if len(domain) == 0 || len(domain) > 253 || !strings.Contains(domain, ".") {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Service) SubscriptionRules(ctx context.Context) model.SubscriptionRules {
+	raw, err := s.store.Setting(ctx, SubscriptionRulesSettingKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return DefaultSubscriptionRules()
+	}
+	var parsed model.SubscriptionRules
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return DefaultSubscriptionRules()
+	}
+	normalized, err := NormalizeSubscriptionRules(parsed)
+	if err != nil {
+		return DefaultSubscriptionRules()
+	}
+	return normalized
+}
+
+func (s *Service) SetSubscriptionRules(ctx context.Context, input model.SubscriptionRules) (model.SubscriptionRules, error) {
+	normalized, err := NormalizeSubscriptionRules(input)
+	if err != nil {
+		return model.SubscriptionRules{}, err
+	}
+	encoded, err := json.Marshal(normalized)
+	if err != nil {
+		return model.SubscriptionRules{}, err
+	}
+	if err := s.store.SetSetting(ctx, SubscriptionRulesSettingKey, string(encoded)); err != nil {
+		return model.SubscriptionRules{}, err
+	}
+	return normalized, nil
+}
 
 func (s *Service) Render(ctx context.Context, token, format string) ([]byte, string, error) {
 	return s.RenderWithProfile(ctx, token, format, "")
@@ -132,7 +235,8 @@ func (s *Service) RenderWithProfile(ctx context.Context, token, format, profile 
 		return renderURIList(items, format), "text/plain; charset=utf-8", nil
 	case "clash":
 		managementHost, _ := s.store.Setting(ctx, "management_host")
-		body, err := ClashWithProfile(items, profile, publicHost, managementHost)
+		customRules := s.SubscriptionRules(ctx)
+		body, err := ClashWithOptions(items, profile, customRules, publicHost, managementHost)
 		return body, "application/yaml; charset=utf-8", err
 	case "singbox":
 		body, err := SingBox(items)
@@ -352,6 +456,10 @@ func Clash(items []item) ([]byte, error) {
 }
 
 func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) ([]byte, error) {
+	return ClashWithOptions(items, profile, DefaultSubscriptionRules(), extraDirectHosts...)
+}
+
+func ClashWithOptions(items []item, profile string, customRules model.SubscriptionRules, extraDirectHosts ...string) ([]byte, error) {
 	profile = strings.ToLower(strings.TrimSpace(profile))
 	switch profile {
 	case "", ClashProfileSplit:
@@ -444,6 +552,14 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 		"+.qishui.com",
 		"+.bdurl.net",
 		"+.zijieapi.com",
+	)
+	customDirectFilters := make([]string, 0, len(customRules.DirectDomains))
+	for _, domain := range customRules.DirectDomains {
+		pattern := "+." + domain
+		fakeIPFilter = append(fakeIPFilter, pattern)
+		customDirectFilters = append(customDirectFilters, pattern)
+	}
+	fakeIPFilter = append(fakeIPFilter,
 		"geosite:private",
 		"geosite:cn",
 	)
@@ -451,11 +567,23 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 	rules := append(directRules,
 		"GEOSITE,private,DIRECT",
 		"GEOIP,LAN,DIRECT,no-resolve",
+	)
+	for _, domain := range customRules.DirectDomains {
+		rules = append(rules, "DOMAIN-SUFFIX,"+domain+",DIRECT")
+	}
+	rules = append(rules,
 		"DOMAIN-SUFFIX,snssdk.com,DIRECT",
 		"DOMAIN-SUFFIX,qishui.com,DIRECT",
 		"DOMAIN-SUFFIX,bdurl.net,DIRECT",
 		"DOMAIN-SUFFIX,zijieapi.com,DIRECT",
-		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+	)
+	if customRules.BlockQUIC {
+		rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+	}
+	for _, domain := range customRules.ProxyDomains {
+		rules = append(rules, "DOMAIN-SUFFIX,"+domain+",PROXY")
+	}
+	rules = append(rules,
 		"GEOSITE,category-ai-!cn,PROXY",
 		"GEOSITE,google-play,PROXY",
 		"GEOSITE,google-cn,PROXY",
@@ -468,6 +596,37 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 		"GEOIP,CN,DIRECT",
 		"MATCH,PROXY",
 	)
+
+	nameserverPolicy := map[string]any{
+		"+.googleapis.cn,+.xn--ngstr-lra8j.com,+.gvt1.com,+.gvt2.com": []string{
+			"https://1.1.1.1/dns-query#PROXY",
+			"https://8.8.8.8/dns-query#PROXY",
+		},
+		"+.snssdk.com,+.qishui.com,+.bdurl.net,+.zijieapi.com": []string{
+			"https://dns.alidns.com/dns-query",
+			"https://doh.pub/dns-query",
+		},
+		"geosite:cn,private": []string{
+			"https://dns.alidns.com/dns-query",
+			"https://doh.pub/dns-query",
+		},
+	}
+	if len(customDirectFilters) > 0 {
+		nameserverPolicy[strings.Join(customDirectFilters, ",")] = []string{
+			"https://dns.alidns.com/dns-query",
+			"https://doh.pub/dns-query",
+		}
+	}
+	if len(customRules.ProxyDomains) > 0 {
+		customProxyFilters := make([]string, 0, len(customRules.ProxyDomains))
+		for _, domain := range customRules.ProxyDomains {
+			customProxyFilters = append(customProxyFilters, "+."+domain)
+		}
+		nameserverPolicy[strings.Join(customProxyFilters, ",")] = []string{
+			"https://1.1.1.1/dns-query#PROXY",
+			"https://8.8.8.8/dns-query#PROXY",
+		}
+	}
 
 	document := map[string]any{
 		"mixed-port":          7890,
@@ -518,20 +677,7 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 				"https://1.1.1.1/dns-query#PROXY",
 				"https://8.8.8.8/dns-query#PROXY",
 			},
-			"nameserver-policy": map[string]any{
-				"+.googleapis.cn,+.xn--ngstr-lra8j.com,+.gvt1.com,+.gvt2.com": []string{
-					"https://1.1.1.1/dns-query#PROXY",
-					"https://8.8.8.8/dns-query#PROXY",
-				},
-				"+.snssdk.com,+.qishui.com,+.bdurl.net,+.zijieapi.com": []string{
-					"https://dns.alidns.com/dns-query",
-					"https://doh.pub/dns-query",
-				},
-				"geosite:cn,private": []string{
-					"https://dns.alidns.com/dns-query",
-					"https://doh.pub/dns-query",
-				},
-			},
+			"nameserver-policy": nameserverPolicy,
 		},
 		"tun": map[string]any{
 			"enable":                true,

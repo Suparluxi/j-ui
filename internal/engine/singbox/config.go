@@ -47,23 +47,40 @@ type AIRouting struct {
 	Exclude    []string
 }
 
+type Options struct {
+	NativeStrategy string
+}
+
 func Generate(items []NodeWithClients) ([]byte, error) {
-	return generate(items, nil, false, nil)
+	return generate(items, nil, false, nil, Options{})
 }
 
 func GenerateWithOutbounds(items []NodeWithClients, configured []model.Outbound) ([]byte, error) {
-	return generate(items, configured, true, nil)
+	return generate(items, configured, true, nil, Options{})
 }
 
 func GenerateWithAIRouting(items []NodeWithClients, configured []model.Outbound, ai *AIRouting) ([]byte, error) {
-	return generate(items, configured, true, ai)
+	return generate(items, configured, true, ai, Options{})
 }
 
-func generate(items []NodeWithClients, configured []model.Outbound, routing bool, ai *AIRouting) ([]byte, error) {
+func GenerateWithOptions(items []NodeWithClients, configured []model.Outbound, ai *AIRouting, opts Options) ([]byte, error) {
+	return generate(items, configured, true, ai, opts)
+}
+
+func generate(items []NodeWithClients, configured []model.Outbound, routing bool, ai *AIRouting, opts Options) ([]byte, error) {
 	inbounds := make([]any, 0, len(items))
 	var outbounds []any
+	useDomainResolver := opts.NativeStrategy == model.OutboundStrategyPreferIPv4 ||
+		opts.NativeStrategy == model.OutboundStrategyIPv4Only
 	if routing {
-		outbounds = []any{map[string]any{"type": "direct", "tag": "native", "udp_fragment": true}}
+		nativeOutbound := map[string]any{"type": "direct", "tag": "native", "udp_fragment": true}
+		if useDomainResolver {
+			nativeOutbound["domain_resolver"] = map[string]any{
+				"server":   "local",
+				"strategy": opts.NativeStrategy,
+			}
+		}
+		outbounds = []any{nativeOutbound}
 	}
 	available := make(map[int64]model.Outbound, len(configured))
 	required := make(map[int64]bool)
@@ -178,10 +195,19 @@ func generate(items []NodeWithClients, configured []model.Outbound, routing bool
 	}
 	if routing {
 		config["outbounds"] = outbounds
-		config["route"] = map[string]any{
+		route := map[string]any{
 			"rules": rules,
 			"final": "native",
 		}
+		if useDomainResolver {
+			config["dns"] = map[string]any{
+				"servers": []map[string]any{
+					{"type": "local", "tag": "local"},
+				},
+			}
+			route["default_domain_resolver"] = "local"
+		}
+		config["route"] = route
 	}
 	return json.MarshalIndent(config, "", "  ")
 }

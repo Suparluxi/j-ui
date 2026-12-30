@@ -637,3 +637,46 @@ func TestClashProfilesSupportAntiLeakSplitAndGlobal(t *testing.T) {
 		t.Fatalf("expected error for unsupported Clash profile")
 	}
 }
+
+func TestClashWithCustomRulesAndValidation(t *testing.T) {
+	items := []item{
+		{
+			node: model.Node{
+				ID: 1, Name: "SG-Reality", Protocol: model.ProtocolVLESSReality, Port: 8881, Enabled: true,
+				Settings: map[string]any{"server_name": "www.visa.com.sg", "public_key": "pub", "short_id": "01234567"},
+			},
+			client: model.Client{ID: 1, Enabled: true, Credential: map[string]any{"uuid": "11111111-1111-4111-8111-111111111111", "flow": "xtls-rprx-vision"}},
+			host:   "203.0.113.10",
+		},
+	}
+	rules, err := NormalizeSubscriptionRules(model.SubscriptionRules{
+		DirectDomains: []string{" +.MyLocal.CN ", "mylocal.cn"},
+		ProxyDomains:  []string{"*.SpecialAI.Example"},
+		BlockQUIC:     false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules.DirectDomains) != 1 || rules.DirectDomains[0] != "mylocal.cn" ||
+		len(rules.ProxyDomains) != 1 || rules.ProxyDomains[0] != "specialai.example" {
+		t.Fatalf("normalized rules = %#v", rules)
+	}
+	body, err := ClashWithOptions(items, ClashProfileSplit, rules, "203.0.113.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, "DOMAIN-SUFFIX,mylocal.cn,DIRECT") ||
+		!strings.Contains(text, "DOMAIN-SUFFIX,specialai.example,PROXY") ||
+		!strings.Contains(text, "+.mylocal.cn") {
+		t.Fatalf("custom rules missing from Clash YAML:\n%s", text)
+	}
+	if strings.Contains(text, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") {
+		t.Fatalf("QUIC block rule should be omitted when BlockQUIC=false:\n%s", text)
+	}
+	if _, err := NormalizeSubscriptionRules(model.SubscriptionRules{
+		DirectDomains: []string{"bad,DIRECT\n- MATCH,DIRECT"},
+	}); err == nil {
+		t.Fatal("expected domain injection to be rejected")
+	}
+}

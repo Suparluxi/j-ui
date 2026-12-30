@@ -40,7 +40,8 @@ func TestGenerateProtocolGoldens(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(bytes.TrimSpace(got), bytes.TrimSpace(expected)) {
+			normalizedExpected := bytes.ReplaceAll(expected, []byte("\r\n"), []byte("\n"))
+			if !bytes.Equal(bytes.TrimSpace(got), bytes.TrimSpace(normalizedExpected)) {
 				t.Fatalf("generated config changed\n--- expected\n%s\n--- got\n%s", expected, got)
 			}
 		})

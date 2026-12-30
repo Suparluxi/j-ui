@@ -215,3 +215,47 @@ func TestGenerateAIRoutingCoversEligibleInbounds(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateWithOptionsOutboundStrategy(t *testing.T) {
+	items := []NodeWithClients{
+		{Node: model.Node{ID: 1, Protocol: model.ProtocolSOCKS5, Listen: "127.0.0.1", Port: 1081, Enabled: true}},
+	}
+	for _, strategy := range []string{model.OutboundStrategyPreferIPv4, model.OutboundStrategyIPv4Only} {
+		raw, err := GenerateWithOptions(items, nil, nil, Options{NativeStrategy: strategy})
+		if err != nil {
+			t.Fatalf("strategy %s: %v", strategy, err)
+		}
+		var doc struct {
+			DNS struct {
+				Servers []map[string]any `json:"servers"`
+			} `json:"dns"`
+			Outbounds []map[string]any `json:"outbounds"`
+			Route     map[string]any   `json:"route"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.DNS.Servers) != 1 || doc.DNS.Servers[0]["tag"] != "local" {
+			t.Fatalf("strategy %s: unexpected dns servers: %#v", strategy, doc.DNS.Servers)
+		}
+		if doc.Route["default_domain_resolver"] != "local" {
+			t.Fatalf("strategy %s: missing default_domain_resolver: %#v", strategy, doc.Route)
+		}
+		resolver, ok := doc.Outbounds[0]["domain_resolver"].(map[string]any)
+		if !ok || resolver["server"] != "local" || resolver["strategy"] != strategy {
+			t.Fatalf("strategy %s: unexpected native domain_resolver: %#v", strategy, doc.Outbounds[0])
+		}
+	}
+
+	rawAsIs, err := GenerateWithOptions(items, nil, nil, Options{NativeStrategy: model.OutboundStrategyAsIs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asIsDoc map[string]any
+	if err := json.Unmarshal(rawAsIs, &asIsDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasDNS := asIsDoc["dns"]; hasDNS {
+		t.Fatalf("as_is strategy should not emit dns block: %s", rawAsIs)
+	}
+}

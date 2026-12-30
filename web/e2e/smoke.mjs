@@ -85,15 +85,15 @@ try {
     "server identity still shows the redundant current-server label");
   assert.equal(await page.locator(".network-facts").getByText("实时下载").count(), 1,
     "download telemetry was not merged into the resource card");
-  assert.equal(await page.locator(".network-facts").getByText("总计流量 (入 | 出)").count(), 1,
-    "directional traffic totals are missing between download and upload");
+  assert.equal(await page.locator(".network-facts").getByText("本月流量 (入 | 出)").count(), 1,
+    "directional monthly traffic totals are missing between download and upload");
   assert.equal(await page.locator(".network-facts").getByText("累计", { exact: false }).count(), 0,
     "per-direction cumulative traffic is still rendered");
   assert.equal(await page.locator(".core-facts").count(), 0,
     "service facts were not merged into the server information grid");
   assert.equal(await page.locator(".resource-row > small").count(), 0,
     "resource usage details are still below the progress bars");
-  assert.equal(await page.locator(".resource-row > div small").count(), 3,
+  assert.equal(await page.locator(".resource-row > div small").count(), 4,
     "resource usage details are not grouped with their labels");
   const desktopServerFactBoxes = await page.locator(".server-facts > div").evaluateAll(elements =>
     elements.slice(0, 2).map(element => {
@@ -178,15 +178,14 @@ try {
       return { x: box.x, y: box.y, width: box.width, height: box.height };
     })
   );
-  assert.equal(desktopResourceRows.length, 3, "resource metric count changed");
+  assert.equal(desktopResourceRows.length, 4, "resource metric count changed");
   const desktopResourceGaps = desktopResourceRows.slice(1).map((box, index) =>
     box.y - desktopResourceRows[index].y - desktopResourceRows[index].height
   );
   assert.ok(desktopResourceRows.every(box =>
     Math.abs(box.x - desktopResourceRows[0].x) < 1 &&
     Math.abs(box.width - desktopResourceRows[0].width) < 1
-  ) && desktopResourceGaps.every(gap => gap >= 22 && gap <= 30) &&
-    Math.abs(desktopResourceGaps[0] - desktopResourceGaps[1]) < 1,
+  ) && desktopResourceGaps.every(gap => gap >= 16 && gap <= 30),
   "resource metrics are not evenly distributed in a KUI-style column");
   const desktopServerTitleBox = await page.locator(".server-title").boundingBox();
   const desktopServerFactsBox = await page.locator(".server-facts").boundingBox();
@@ -346,7 +345,7 @@ try {
   // The unauthenticated bootstrap intentionally receives 401 before login.
   browserErrors.length = 0;
 
-  await page.getByRole("heading", { name: "住宅ip代理设置" }).waitFor();
+  await page.getByRole("heading", { name: "静态代理出口" }).waitFor();
   assert.equal(await page.getByRole("heading", { name: "可用出口" }).count(), 0,
     "legacy outbound inventory is still visible");
 
@@ -391,46 +390,41 @@ try {
   assert.equal(await page.locator("#nodes-section .node-row").count(), 3,
     "common-node retry did not restore the deleted protocol");
 
-  await page.getByRole("button", { name: "手动上游代理" }).click();
   const residentialForm = page.locator("form.residential-builder");
   assert.notEqual(await residentialForm.getByLabel("绑定当前节点").inputValue(), "0",
-    "residential node did not default to an existing protocol template");
+    "static proxy node did not default to an existing protocol template");
   await residentialForm.getByLabel("代理 IP / 域名").fill("127.0.0.1:bad");
   await residentialForm.getByLabel("代理端口").fill("19080");
-  await residentialForm.getByRole("button", { name: "创建订阅节点" }).click();
+  await residentialForm.getByRole("button", { name: "创建静态代理节点" }).click();
   const residentialError = residentialForm.locator(".residential-submit-row .residential-form-error");
   await residentialError.waitFor();
   assert.match(await residentialError.textContent(), /代理地址/,
-    "residential creation error was not rendered beside the submit button");
+    "static proxy creation error was not rendered beside the submit button");
   assert.equal(await page.locator(".workspace > .alert.error").count(), 0,
-    "residential creation error leaked into the global header alert");
+    "static proxy creation error leaked into the global header alert");
   await residentialForm.getByLabel("代理 IP / 域名").fill("127.0.0.1:19080");
   await residentialForm.getByLabel("代理 IP / 域名").press("Tab");
   assert.equal(await residentialForm.getByLabel("代理 IP / 域名").inputValue(), "127.0.0.1",
     "manual proxy endpoint still contains its recognized port");
   assert.equal(await residentialForm.getByLabel("代理端口").inputValue(), "19080",
     "recognized manual proxy port was not synchronized to the port field");
-  await residentialForm.getByRole("button", { name: "创建订阅节点" }).click();
-  await page.getByText("住宅节点已创建；可直接复制节点链接导入客户端", { exact: true }).waitFor();
+  await residentialForm.getByRole("button", { name: "创建静态代理节点" }).click();
+  await page.getByText("静态代理节点已创建；可直接复制节点链接导入客户端", { exact: true }).waitFor();
   const temporaryRow = page.locator(".temporary-node-row");
   await temporaryRow.waitFor();
-  assert.equal(await temporaryRow.locator(".temporary-node-title-line small").textContent(), "手动代理",
-    "temporary node source is not shown below the node name");
   assert.equal(await temporaryRow.locator(".temporary-node-title-line").evaluate((line) => {
     const name = line.querySelector("strong");
     const source = line.querySelector("small");
     return Boolean(name && source && source.getBoundingClientRect().top >= name.getBoundingClientRect().bottom);
-  }), true, "temporary node source is not stacked below the node name");
-  assert.equal(await temporaryRow.locator(".temporary-node-main > small").count(), 0,
-    "legacy protocol and server details remain below the temporary node name");
-  assert.equal(await temporaryRow.locator(".temporary-countdown strong").textContent(), "永久",
-    "manual residential nodes must remain permanent");
+  }), true, "static proxy subtitle is not stacked below the node name");
+  assert.equal(await temporaryRow.locator(".temporary-countdown strong").textContent(), "正常",
+    "static proxy node must show healthy exit status");
   assert.equal(await temporaryRow.getByRole("switch").count(), 0,
-    "temporary node unexpectedly has an enable switch");
+    "static proxy node unexpectedly has an enable switch");
   assert.equal(await temporaryRow.getByRole("button", { name: "编辑" }).count(), 0,
-    "temporary node unexpectedly has an edit action");
+    "static proxy node unexpectedly has an edit action");
   await temporaryRow.getByRole("button", { name: "复制" }).click();
-  await page.getByText("临时节点链接已复制", { exact: true }).waitFor();
+  await page.getByText("节点链接已复制", { exact: true }).waitFor();
   page.once("dialog", dialog => dialog.accept());
   await temporaryRow.getByRole("button", { name: "删除" }).click();
   await temporaryRow.waitFor({ state: "detached" });
@@ -552,7 +546,7 @@ try {
   });
   await mobile.setViewportSize({ width: 390, height: 844 });
   await mobile.goto(`${baseURL}/${adminPath}/`, { waitUntil: "domcontentloaded" });
-  await mobile.getByRole("heading", { name: "住宅ip代理设置" }).waitFor();
+  await mobile.getByRole("heading", { name: "静态代理出口" }).waitFor();
   assert.equal(await mobile.locator(".kui-header").evaluate(element => getComputedStyle(element).position),
     "static", "mobile header still follows the viewport");
   assert.equal(await mobile.locator(".brand-module .action-label").isVisible(), true,

@@ -444,7 +444,7 @@ func validateLogicalState(databasePath, keyPath string) error {
 	}
 	foreignKeyRows.Close()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 1 || version > 10 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 1 || version > 11 {
 		return fmt.Errorf("backup has unsupported schema version %d", version)
 	}
 	var adminID, adminCount int
@@ -569,7 +569,7 @@ func validateLogicalState(databasePath, keyPath string) error {
 		}
 		outboundRows.Close()
 	}
-	if version >= 8 {
+	if version >= 8 && version < 11 {
 		var invalidManagedKinds int
 		if err := db.QueryRow(
 			`SELECT COUNT(*) FROM outbounds WHERE managed_kind NOT IN ('manual', 'vpngate')`,

@@ -9,19 +9,18 @@ import (
 )
 
 type Config struct {
-	ListenAddress   string
-	TLSCertificate  string
-	TLSPrivateKey   string
-	DataDir         string
-	ConfigDir       string
-	DatabasePath    string
-	SecretKeyPath   string
-	SingBoxBinary   string
-	SingBoxConfig   string
-	SessionTTL      time.Duration
-	MockEngine      bool
-	VPNGateMaxExits int
-	NodeStartPort   int
+	ListenAddress  string
+	TLSCertificate string
+	TLSPrivateKey  string
+	DataDir        string
+	ConfigDir      string
+	DatabasePath   string
+	SecretKeyPath  string
+	SingBoxBinary  string
+	SingBoxConfig  string
+	SessionTTL     time.Duration
+	MockEngine     bool
+	NodeStartPort  int
 }
 
 func Load() Config {
@@ -36,19 +35,18 @@ func LoadFromFile(path string) Config {
 	dataDir := value("JUI_DATA_DIR", "/var/lib/j-ui", fileValues)
 	configDir := value("JUI_CONFIG_DIR", "/etc/j-ui", fileValues)
 	return Config{
-		ListenAddress:   value("JUI_LISTEN_ADDRESS", "0.0.0.0:8443", fileValues),
-		TLSCertificate:  value("JUI_TLS_CERTIFICATE_PATH", "", fileValues),
-		TLSPrivateKey:   value("JUI_TLS_KEY_PATH", "", fileValues),
-		DataDir:         dataDir,
-		ConfigDir:       configDir,
-		DatabasePath:    filepath.Join(dataDir, "j-ui.db"),
-		SecretKeyPath:   filepath.Join(configDir, "secret.key"),
-		SingBoxBinary:   value("JUI_SINGBOX_BINARY", "/usr/local/lib/j-ui/sing-box", fileValues),
-		SingBoxConfig:   filepath.Join(configDir, "sing-box.json"),
-		SessionTTL:      12 * time.Hour,
-		MockEngine:      value("JUI_ENGINE_MODE", "", fileValues) == "mock",
-		VPNGateMaxExits: boundedInt(value("JUI_VPNGATE_MAX_EXITS", "5", fileValues), 5, 1, 5),
-		NodeStartPort:   boundedInt(value("JUI_NODE_START_PORT", "8881", fileValues), 8881, 1, 65535),
+		ListenAddress:  value("JUI_LISTEN_ADDRESS", "0.0.0.0:8443", fileValues),
+		TLSCertificate: value("JUI_TLS_CERTIFICATE_PATH", "", fileValues),
+		TLSPrivateKey:  value("JUI_TLS_KEY_PATH", "", fileValues),
+		DataDir:        dataDir,
+		ConfigDir:      configDir,
+		DatabasePath:   filepath.Join(dataDir, "j-ui.db"),
+		SecretKeyPath:  filepath.Join(configDir, "secret.key"),
+		SingBoxBinary:  value("JUI_SINGBOX_BINARY", "/usr/local/lib/j-ui/sing-box", fileValues),
+		SingBoxConfig:  filepath.Join(configDir, "sing-box.json"),
+		SessionTTL:     12 * time.Hour,
+		MockEngine:     value("JUI_ENGINE_MODE", "", fileValues) == "mock",
+		NodeStartPort:  boundedInt(value("JUI_NODE_START_PORT", "8881", fileValues), 8881, 1, 65535),
 	}
 }
 
@@ -81,10 +79,6 @@ func ReloadFromFile(path string, fallback Config) Config {
 		SingBoxConfig:  filepath.Join(configDir, "sing-box.json"),
 		SessionTTL:     fallback.SessionTTL,
 		MockEngine:     mockEngine,
-		VPNGateMaxExits: boundedInt(
-			fileValue("JUI_VPNGATE_MAX_EXITS", "5", fileValues),
-			fallback.VPNGateMaxExits, 1, 5,
-		),
 		NodeStartPort: boundedInt(
 			fileValue("JUI_NODE_START_PORT", "8881", fileValues),
 			nodeStartPort, 1, 65535,
@@ -124,7 +118,6 @@ func readEnvironmentFile(path string) map[string]string {
 		"JUI_CONFIG_DIR":           true,
 		"JUI_SINGBOX_BINARY":       true,
 		"JUI_ENGINE_MODE":          true,
-		"JUI_VPNGATE_MAX_EXITS":    true,
 		"JUI_NODE_START_PORT":      true,
 	}
 	scanner := bufio.NewScanner(file)

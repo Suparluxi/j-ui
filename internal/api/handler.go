@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -27,10 +26,9 @@ import (
 	nodeservice "github.com/Suparluxi/j-ui/internal/node"
 	"github.com/Suparluxi/j-ui/internal/problem"
 	"github.com/Suparluxi/j-ui/internal/subscription"
-	"github.com/Suparluxi/j-ui/internal/vpngate"
 )
 
-var Version = "1.1.9"
+var Version = "1.2.0"
 
 const countryLookupBaseURL = "https://ip.net.coffee/api/ip/lookup/"
 
@@ -38,11 +36,9 @@ type Dependencies struct {
 	Store                  *database.Store
 	Auth                   *auth.Service
 	Nodes                  *nodeservice.Service
-	VPNGate                *vpngate.Service
 	Subscriptions          *subscription.Service
 	Monitor                *monitor.Service
 	MockMode               bool
-	LiveMockIPInspection   bool
 	VerifyHTTPSIngress     func(context.Context, string) error
 	VerifyCloudflareTunnel func(context.Context, string, int) (int, error)
 	Backup                 func(context.Context, string) error
@@ -51,11 +47,10 @@ type Dependencies struct {
 }
 
 type Handler struct {
-	frontend        fs.FS
-	deps            Dependencies
-	mux             *http.ServeMux
-	settings        sync.Mutex
-	residentialJobs *residentialJobManager
+	frontend fs.FS
+	deps     Dependencies
+	mux      *http.ServeMux
+	settings sync.Mutex
 }
 
 type healthResponse struct {
@@ -83,10 +78,9 @@ func NewHandler(frontend fs.FS, dependencies ...Dependencies) http.Handler {
 		deps = dependencies[0]
 	}
 	handler := &Handler{
-		frontend:        frontend,
-		deps:            deps,
-		mux:             http.NewServeMux(),
-		residentialJobs: newResidentialJobManager(),
+		frontend: frontend,
+		deps:     deps,
+		mux:      http.NewServeMux(),
 	}
 	handler.routes()
 	return securityHeaders(validateAPIPathIDs(jsonMethodErrors(handler.mux)))
@@ -119,6 +113,12 @@ func (h *Handler) routes() {
 	h.mux.Handle("PUT /api/v1/settings/node-start-port", h.requireAuth(http.HandlerFunc(h.setNodeStartPort)))
 	h.mux.Handle("GET /api/v1/settings/protocol-prerequisites", h.requireAuth(http.HandlerFunc(h.getProtocolPrerequisites)))
 	h.mux.Handle("PUT /api/v1/settings/protocol-prerequisites", h.requireAuth(http.HandlerFunc(h.setProtocolPrerequisites)))
+	h.mux.Handle("GET /api/v1/settings/traffic", h.requireAuth(http.HandlerFunc(h.getTrafficSettings)))
+	h.mux.Handle("PUT /api/v1/settings/traffic", h.requireAuth(http.HandlerFunc(h.setTrafficSettings)))
+	h.mux.Handle("GET /api/v1/settings/outbound-strategy", h.requireAuth(http.HandlerFunc(h.getOutboundStrategy)))
+	h.mux.Handle("PUT /api/v1/settings/outbound-strategy", h.requireAuth(http.HandlerFunc(h.setOutboundStrategy)))
+	h.mux.Handle("GET /api/v1/settings/subscription-rules", h.requireAuth(http.HandlerFunc(h.getSubscriptionRules)))
+	h.mux.Handle("PUT /api/v1/settings/subscription-rules", h.requireAuth(http.HandlerFunc(h.setSubscriptionRules)))
 	h.mux.Handle("GET /api/v1/nodes", h.requireAuth(http.HandlerFunc(h.listNodes)))
 	h.mux.Handle("POST /api/v1/nodes", h.requireAuth(http.HandlerFunc(h.createNode)))
 	h.mux.Handle("GET /api/v1/nodes/{id}", h.requireAuth(http.HandlerFunc(h.getNode)))
@@ -145,24 +145,6 @@ func (h *Handler) routes() {
 	h.mux.Handle("GET /api/v1/landing/rules", h.requireAuth(http.HandlerFunc(h.getLandingRules)))
 	h.mux.Handle("PUT /api/v1/landing/rules", h.requireAuth(http.HandlerFunc(h.setLandingRules)))
 	h.mux.Handle("POST /api/v1/landing/rules/refresh", h.requireAuth(http.HandlerFunc(h.refreshLandingRules)))
-	h.mux.Handle("GET /api/v1/vpngate/regions", h.requireAuth(http.HandlerFunc(h.vpnGateRegions)))
-	h.mux.Handle("GET /api/v1/vpngate/nodes", h.requireAuth(http.HandlerFunc(h.vpnGateNodes)))
-	h.mux.Handle("POST /api/v1/vpngate/inspect", h.requireAuth(http.HandlerFunc(h.inspectVPNGateIP)))
-	h.mux.Handle("POST /api/v1/vpngate/refresh", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		log.Print("VPNGate refresh request started")
-		defer func() {
-			log.Printf("VPNGate refresh request finished in %s", time.Since(start).Round(time.Millisecond))
-		}()
-		h.requireAuth(http.HandlerFunc(h.refreshVPNGate)).ServeHTTP(w, r)
-	}))
-	h.mux.Handle("GET /api/v1/vpngate/outbounds", h.requireAuth(http.HandlerFunc(h.listVPNGateExits)))
-	h.mux.Handle("POST /api/v1/vpngate/outbounds", h.requireAuth(http.HandlerFunc(h.createVPNGateExit)))
-	h.mux.Handle("POST /api/v1/vpngate/outbounds/{id}/swap", h.requireAuth(http.HandlerFunc(h.swapVPNGateExit)))
-	h.mux.Handle("POST /api/v1/vpngate/outbounds/{id}/extend", h.requireAuth(http.HandlerFunc(h.extendVPNGateExit)))
-	h.mux.Handle("DELETE /api/v1/vpngate/outbounds/{id}", h.requireAuth(http.HandlerFunc(h.deleteVPNGateExit)))
-	h.mux.Handle("POST /api/v1/residential-nodes/vpngate", h.requireAuth(http.HandlerFunc(h.createVPNGateResidentialNode)))
-	h.mux.Handle("GET /api/v1/residential-nodes/jobs/{id}", h.requireAuth(http.HandlerFunc(h.getResidentialNodeJob)))
 	h.mux.Handle("POST /api/v1/residential-nodes/manual", h.requireAuth(http.HandlerFunc(h.createManualResidentialNode)))
 	h.mux.Handle("DELETE /api/v1/residential-nodes/{id}", h.requireAuth(http.HandlerFunc(h.deleteResidentialNode)))
 
@@ -188,18 +170,12 @@ func (h *Handler) routes() {
 func validateAPIPathIDs(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		residentialNodePath := strings.HasPrefix(r.URL.Path, "/api/v1/residential-nodes/") &&
-			r.URL.Path != "/api/v1/residential-nodes/vpngate" &&
-			r.URL.Path != "/api/v1/residential-nodes/manual" &&
-			!strings.HasPrefix(r.URL.Path, "/api/v1/residential-nodes/jobs/")
+			r.URL.Path != "/api/v1/residential-nodes/manual"
 		if strings.HasPrefix(r.URL.Path, "/api/v1/nodes/") ||
 			strings.HasPrefix(r.URL.Path, "/api/v1/outbounds/") ||
-			strings.HasPrefix(r.URL.Path, "/api/v1/vpngate/outbounds/") ||
 			residentialNodePath {
 			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 			indices := []int{3}
-			if len(parts) > 3 && parts[2] == "vpngate" {
-				indices = []int{4}
-			}
 			if len(parts) > 4 && parts[4] == "clients" && len(parts) > 5 {
 				indices = append(indices, 5)
 			}
@@ -289,6 +265,9 @@ func apiAllowedMethods(path string) ([]string, bool) {
 		"/api/v1/settings/language":               {http.MethodGet, http.MethodPut},
 		"/api/v1/settings/node-start-port":        {http.MethodGet, http.MethodPut},
 		"/api/v1/settings/protocol-prerequisites": {http.MethodGet, http.MethodPut},
+		"/api/v1/settings/traffic":                {http.MethodGet, http.MethodPut},
+		"/api/v1/settings/outbound-strategy":      {http.MethodGet, http.MethodPut},
+		"/api/v1/settings/subscription-rules":     {http.MethodGet, http.MethodPut},
 		"/api/v1/subscription":                    {http.MethodGet},
 		"/api/v1/subscription/preview":            {http.MethodGet},
 		"/api/v1/subscription/reset":              {http.MethodPost},
@@ -299,7 +278,6 @@ func apiAllowedMethods(path string) ([]string, bool) {
 		"/api/v1/system/update":                   {http.MethodPost},
 		"/api/v1/system/restart":                  {http.MethodPost},
 		"/api/v1/events":                          {http.MethodGet},
-		"/api/v1/residential-nodes/vpngate":       {http.MethodPost},
 		"/api/v1/residential-nodes/manual":        {http.MethodPost},
 	}
 	if methods, ok := static[path]; ok {
@@ -309,28 +287,6 @@ func apiAllowedMethods(path string) ([]string, bool) {
 	if len(parts) == 4 && parts[0] == "api" && parts[1] == "v1" &&
 		parts[2] == "residential-nodes" {
 		return []string{http.MethodDelete}, true
-	}
-	if len(parts) == 5 && parts[0] == "api" && parts[1] == "v1" &&
-		parts[2] == "residential-nodes" && parts[3] == "jobs" {
-		return []string{http.MethodGet}, true
-	}
-	if len(parts) >= 3 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "vpngate" {
-		switch {
-		case len(parts) == 4 && (parts[3] == "regions" || parts[3] == "nodes"):
-			return []string{http.MethodGet}, true
-		case len(parts) == 4 && parts[3] == "inspect":
-			return []string{http.MethodPost}, true
-		case len(parts) == 4 && parts[3] == "refresh":
-			return []string{http.MethodPost}, true
-		case len(parts) == 4 && parts[3] == "outbounds":
-			return []string{http.MethodGet, http.MethodPost}, true
-		case len(parts) == 5 && parts[3] == "outbounds":
-			return []string{http.MethodDelete}, true
-		case len(parts) == 6 && parts[3] == "outbounds" &&
-			(parts[5] == "swap" || parts[5] == "extend"):
-			return []string{http.MethodPost}, true
-		}
-		return nil, false
 	}
 	if len(parts) >= 3 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "outbounds" {
 		if len(parts) == 3 {
@@ -1095,134 +1051,6 @@ func (h *Handler) checkOutbound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, outbound)
 }
 
-func (h *Handler) vpnGateRegions(w http.ResponseWriter, r *http.Request) {
-	regions, err := h.deps.VPNGate.Regions(r.Context(), vpngate.Filter{})
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, regions)
-}
-
-func (h *Handler) vpnGateNodes(w http.ResponseWriter, r *http.Request) {
-	nodes, err := h.deps.VPNGate.Candidates(r.Context(), vpngate.Filter{
-		Country: r.URL.Query().Get("country"),
-	})
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, nodes)
-}
-
-func (h *Handler) inspectVPNGateIP(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		HostName string `json:"hostName"`
-	}
-	if !decodeJSON(w, r, &input) {
-		return
-	}
-	hostName := strings.TrimSpace(input.HostName)
-	if hostName == "" {
-		writeError(w, http.StatusBadRequest, "validation_failed", "请选择 VPNGate IP 后再检测", nil)
-		return
-	}
-	// The local mock engine must remain usable when the development machine has
-	// no outbound access to the public IP information provider. Production mode
-	// always performs the real lookup through the VPNGate service inspector.
-	if h.deps.MockMode && !h.deps.LiveMockIPInspection {
-		candidate, err := h.deps.Store.VPNGateCandidate(r.Context(), hostName)
-		if err != nil {
-			writeServiceError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, vpngate.MockInspection(candidate))
-		return
-	}
-	inspection, err := h.deps.VPNGate.Inspect(r.Context(), hostName)
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, inspection)
-}
-
-func (h *Handler) refreshVPNGate(w http.ResponseWriter, r *http.Request) {
-	candidates, err := h.deps.VPNGate.Refresh(r.Context())
-	if err != nil {
-		log.Print("VPNGate refresh failed")
-		writeServiceError(w, err)
-		return
-	}
-	log.Printf("VPNGate refresh succeeded with %d candidates", len(candidates))
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(candidates)})
-}
-
-func (h *Handler) listVPNGateExits(w http.ResponseWriter, r *http.Request) {
-	exits, err := h.deps.VPNGate.Exits(r.Context())
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, exits)
-}
-
-func (h *Handler) createVPNGateExit(w http.ResponseWriter, r *http.Request) {
-	var input vpngate.CreateInput
-	if !decodeJSON(w, r, &input) {
-		return
-	}
-	exit, err := h.deps.VPNGate.Create(r.Context(), input)
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, exit)
-}
-
-func (h *Handler) swapVPNGateExit(w http.ResponseWriter, r *http.Request) {
-	exit, err := h.deps.VPNGate.Swap(r.Context(), pathID(r, "id"))
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, exit)
-}
-
-func (h *Handler) extendVPNGateExit(w http.ResponseWriter, r *http.Request) {
-	var input vpngate.ExtendInput
-	if !decodeJSON(w, r, &input) {
-		return
-	}
-	exit, err := h.deps.VPNGate.Extend(r.Context(), pathID(r, "id"), input)
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, exit)
-}
-
-func (h *Handler) deleteVPNGateExit(w http.ResponseWriter, r *http.Request) {
-	if err := h.deps.VPNGate.Delete(r.Context(), pathID(r, "id")); err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-type residentialVPNGateInput struct {
-	NodeID            int64  `json:"nodeId"`
-	Country           string `json:"country"`
-	CandidateHostName string `json:"candidateHostName"`
-	DurationMinutes   int    `json:"durationMinutes"`
-	Permanent         bool   `json:"permanent"`
-	FailurePolicy     string `json:"failurePolicy"`
-	// Deprecated: retained for API compatibility; candidate filtering is no longer applied.
-	MaxPing      int `json:"maxPing,omitempty"`
-	MinSpeedMbps int `json:"minSpeedMbps,omitempty"`
-	MaxSessions  int `json:"maxSessions,omitempty"`
-}
-
 type residentialManualInput struct {
 	NodeID          int64  `json:"nodeId"`
 	Type            string `json:"type"`
@@ -1231,113 +1059,6 @@ type residentialManualInput struct {
 	Username        string `json:"username"`
 	Password        string `json:"password"`
 	DurationMinutes int    `json:"durationMinutes"` // Accepted for compatibility; manual nodes are permanent.
-}
-
-func (h *Handler) createVPNGateResidentialNode(w http.ResponseWriter, r *http.Request) {
-	var input residentialVPNGateInput
-	if !decodeJSON(w, r, &input) {
-		return
-	}
-	job, err := h.residentialJobs.create("vpngate")
-	if err != nil {
-		writeInternal(w, err)
-		return
-	}
-	go h.runVPNGateResidentialNode(job.ID, input)
-	writeJSON(w, http.StatusAccepted, job)
-}
-
-func (h *Handler) getResidentialNodeJob(w http.ResponseWriter, r *http.Request) {
-	job, ok := h.residentialJobs.get(strings.TrimSpace(r.PathValue("id")))
-	if !ok {
-		writeError(w, http.StatusNotFound, "residential_job_not_found", "创建任务不存在或已过期", nil)
-		return
-	}
-	writeJSON(w, http.StatusOK, job)
-}
-
-func (h *Handler) runVPNGateResidentialNode(id string, input residentialVPNGateInput) {
-	h.residentialJobs.start(id)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	h.settings.Lock()
-	defer h.settings.Unlock()
-	result, err := h.provisionVPNGateResidentialNode(ctx, input)
-	if err != nil {
-		h.residentialJobs.fail(id, err)
-		return
-	}
-	h.residentialJobs.complete(id, result)
-}
-
-func (h *Handler) provisionVPNGateResidentialNode(ctx context.Context, input residentialVPNGateInput) (residentialJobResult, error) {
-	sourceNode, err := h.deps.Nodes.Get(ctx, input.NodeID)
-	if err != nil {
-		return residentialJobResult{}, err
-	}
-	if sourceNode.Protocol == model.ProtocolVLESSArgo {
-		return residentialJobResult{}, problem.New(problem.Conflict, "unsupported_residential_protocol", "Argo 绑定固定 Tunnel 端口，不能作为临时住宅节点模板", nil)
-	}
-	if err := h.checkProtocolPrerequisite(ctx, sourceNode.Protocol, nodeServerName(sourceNode.Settings), sourceNode.Port); err != nil {
-		return residentialJobResult{}, err
-	}
-	exit, reused, err := h.runningVPNGateExit(ctx, input.CandidateHostName)
-	if err != nil {
-		return residentialJobResult{}, err
-	}
-	if !reused {
-		exitName := "住宅节点-" + sourceNode.Name
-		exit, err = h.deps.VPNGate.Create(ctx, vpngate.CreateInput{
-			Name: exitName, Country: input.Country, CandidateHostName: input.CandidateHostName,
-			DurationMinutes: input.DurationMinutes, Permanent: input.Permanent, FailurePolicy: input.FailurePolicy,
-		})
-		if err != nil {
-			if exit.ID != 0 {
-				_ = h.deps.VPNGate.Delete(context.WithoutCancel(ctx), exit.ID)
-			}
-			return residentialJobResult{}, err
-		}
-	}
-	name := residentialNodeName(h.serverName(ctx), sourceNode.Protocol, "vpngate", exit.Country)
-	node, err := h.deps.Nodes.CloneTemporary(
-		ctx, sourceNode.ID, name, exit.OutboundID, exit.ExpiresAt, "vpngate", exit.Country,
-	)
-	if err != nil {
-		if !reused {
-			_ = h.deps.VPNGate.Delete(context.WithoutCancel(ctx), exit.ID)
-		}
-		return residentialJobResult{}, err
-	}
-	uri, err := h.deps.Subscriptions.NodeURI(ctx, node.ID)
-	if err != nil {
-		_ = h.deps.Nodes.Delete(context.WithoutCancel(ctx), node.ID)
-		if !reused {
-			_ = h.deps.VPNGate.Delete(context.WithoutCancel(ctx), exit.ID)
-		}
-		return residentialJobResult{}, err
-	}
-	return residentialJobResult{
-		Node: node, URI: uri, Source: "vpngate", Country: exit.Country,
-		ExitID: exit.ID, ExpiresAt: exit.ExpiresAt, ReusedExit: reused,
-	}, nil
-}
-
-func (h *Handler) runningVPNGateExit(ctx context.Context, candidateHostName string) (model.VPNGateExit, bool, error) {
-	candidateHostName = strings.TrimSpace(candidateHostName)
-	if candidateHostName == "" {
-		return model.VPNGateExit{}, false, nil
-	}
-	exits, err := h.deps.VPNGate.Exits(ctx)
-	if err != nil {
-		return model.VPNGateExit{}, false, err
-	}
-	for _, exit := range exits {
-		if exit.CandidateHostName == candidateHostName && exit.Status == "running" &&
-			(exit.ExpiresAt == nil || exit.ExpiresAt.After(time.Now().UTC())) {
-			return exit, true, nil
-		}
-	}
-	return model.VPNGateExit{}, false, nil
 }
 
 func (h *Handler) createManualResidentialNode(w http.ResponseWriter, r *http.Request) {
@@ -1353,14 +1074,14 @@ func (h *Handler) createManualResidentialNode(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if sourceNode.Protocol == model.ProtocolVLESSArgo {
-		writeError(w, http.StatusConflict, "unsupported_residential_protocol", "Argo 绑定固定 Tunnel 端口，不能作为临时住宅节点模板", nil)
+		writeError(w, http.StatusConflict, "unsupported_residential_protocol", "Argo 绑定固定 Tunnel 端口，不能作为静态代理节点模板", nil)
 		return
 	}
 	if !h.requireProtocolPrerequisite(w, r.Context(), sourceNode.Protocol, nodeServerName(sourceNode.Settings), sourceNode.Port) {
 		return
 	}
 	outbound, err := h.deps.Nodes.CreateOutbound(r.Context(), nodeservice.OutboundInput{
-		Name: "住宅节点-" + sourceNode.Name, Type: input.Type, Server: input.Server,
+		Name: "静态代理-" + sourceNode.Name, Type: input.Type, Server: input.Server,
 		Port: input.Port, Enabled: true, Username: input.Username, Password: input.Password,
 		CredentialMode: "replace",
 	})
@@ -1374,7 +1095,7 @@ func (h *Handler) createManualResidentialNode(w http.ResponseWriter, r *http.Req
 		return
 	}
 	node, err := h.deps.Nodes.CloneTemporary(
-		r.Context(), sourceNode.ID, residentialNodeName(h.serverName(r.Context()), sourceNode.Protocol, "manual", ""),
+		r.Context(), sourceNode.ID, residentialNodeName(h.serverName(r.Context()), sourceNode.Protocol),
 		outbound.ID, nil, "manual", "",
 	)
 	if err != nil {
@@ -1402,22 +1123,8 @@ func (h *Handler) deleteResidentialNode(w http.ResponseWriter, r *http.Request) 
 	}
 	source := nodeservice.TemporarySource(node)
 	if source == "" || node.OutboundID == nil {
-		writeError(w, http.StatusConflict, "not_temporary_node", "该节点不是住宅 IP 临时节点", nil)
+		writeError(w, http.StatusConflict, "not_temporary_node", "该节点不是静态代理专属节点", nil)
 		return
-	}
-	var exitID int64
-	if source == "vpngate" {
-		exits, listErr := h.deps.VPNGate.Exits(r.Context())
-		if listErr != nil {
-			writeServiceError(w, listErr)
-			return
-		}
-		for _, exit := range exits {
-			if exit.OutboundID == *node.OutboundID {
-				exitID = exit.ID
-				break
-			}
-		}
 	}
 	if err := h.deps.Nodes.Delete(r.Context(), node.ID); err != nil {
 		writeServiceError(w, err)
@@ -1436,11 +1143,7 @@ func (h *Handler) deleteResidentialNode(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if !stillUsed {
-		if source == "vpngate" && exitID != 0 {
-			err = h.deps.VPNGate.Delete(context.WithoutCancel(r.Context()), exitID)
-		} else {
-			err = h.deps.Nodes.DeleteOutbound(context.WithoutCancel(r.Context()), *node.OutboundID)
-		}
+		err = h.deps.Nodes.DeleteOutbound(context.WithoutCancel(r.Context()), *node.OutboundID)
 	}
 	if err != nil {
 		writeServiceError(w, err)
@@ -1449,12 +1152,8 @@ func (h *Handler) deleteResidentialNode(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func residentialNodeName(serverName, protocol, source, country string) string {
-	prefix := strings.TrimSpace(serverName) + "丨S"
-	if source == "vpngate" {
-		prefix += "-" + strings.ToUpper(strings.TrimSpace(country))
-	}
-	return prefix + "丨" + residentialProtocolLabel(protocol) + "_0"
+func residentialNodeName(serverName, protocol string) string {
+	return strings.TrimSpace(serverName) + "丨S丨" + residentialProtocolLabel(protocol) + "_0"
 }
 
 func residentialProtocolLabel(protocol string) string {
@@ -1744,6 +1443,78 @@ func (h *Handler) systemStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
+func (h *Handler) getTrafficSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := h.deps.Monitor.TrafficSettings(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func (h *Handler) setTrafficSettings(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ResetDay            int     `json:"resetDay"`
+		BillingMode         string  `json:"billingMode"`
+		QuotaBytes          uint64  `json:"quotaBytes"`
+		CalibratedUsedBytes *uint64 `json:"calibratedUsedBytes,omitempty"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	updated, err := h.deps.Monitor.UpdateTrafficSettings(r.Context(), model.TrafficSettings{
+		ResetDay:    input.ResetDay,
+		BillingMode: input.BillingMode,
+		QuotaBytes:  input.QuotaBytes,
+	}, input.CalibratedUsedBytes)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "validation_failed", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) getOutboundStrategy(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"strategy": h.deps.Nodes.OutboundStrategy(r.Context()),
+	})
+}
+
+func (h *Handler) setOutboundStrategy(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Strategy string `json:"strategy"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	h.settings.Lock()
+	defer h.settings.Unlock()
+	updated, err := h.deps.Nodes.SetOutboundStrategy(r.Context(), input.Strategy)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	h.deps.Monitor.InvalidateCache()
+	writeJSON(w, http.StatusOK, map[string]string{"strategy": updated})
+}
+
+func (h *Handler) getSubscriptionRules(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.deps.Subscriptions.SubscriptionRules(r.Context()))
+}
+
+func (h *Handler) setSubscriptionRules(w http.ResponseWriter, r *http.Request) {
+	var input model.SubscriptionRules
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	updated, err := h.deps.Subscriptions.SetSubscriptionRules(r.Context(), input)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (h *Handler) systemInfo(w http.ResponseWriter, r *http.Request) {
 	info := monitor.SystemInfo()
 	if code := h.countryCode(r.Context()); code != "" {
@@ -1760,7 +1531,6 @@ func (h *Handler) systemLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	output, err := exec.CommandContext(
 		r.Context(), "journalctl", "-u", "j-ui.service", "-u", "j-ui-sing-box.service",
-		"-u", "jui-vpngate-*",
 		"--no-pager", "-n", strconv.Itoa(limit), "-o", "short-iso",
 	).CombinedOutput()
 	if err != nil {

@@ -2,6 +2,19 @@
 
 本文件记录 J-UI 的版本变更历史，版本号遵循语义化版本规范。
 
+## [v1.2.0] - 2026-12-30
+
+### 重大变更
+- **彻底移除 VPNGate 模块**：删除低稳定性、高风控的免费 VPNGate 公共隧道模块（含 `internal/vpngate`、`internal/netns`、`internal/socksbridge`、`internal/tundns`、相关 API/UI 以及安装脚本中的 `openvpn` 依赖），数据库迁移 v11 自动清理历史临时记录；保留并优化**静态 SOCKS5 / HTTP 代理出口**与 **AI 落地机分流**功能。
+
+### 新增
+- **持久化月度流量监控与校准**：基于 `/proc/net/route` 自动识别主公网网卡，每分钟增量落盘 SQLite（服务退出前强制刷盘），跨 VPS 重启不丢失统计；支持配置账单重置日（1-28 日）、计费方式（双向 / 仅出站 / 取大值）、月度配额进度条，以及填入服务商后台数值进行一键基线校准（`GET/PUT /api/v1/settings/traffic`）。
+- **原生出站 IPv4/IPv6 策略切换**：新增 `prefer_ipv4`（默认）、`ipv4_only` 与 `as_is` 策略（`GET/PUT /api/v1/settings/outbound-strategy`），基于 `sing-box 1.14` 原生 `domain_resolver` 仅作用于 `native` 出站，避免双栈 IPv6 漂移导致平台风控。
+- **订阅自定义分流规则与 YAML 预览**：新增 `GET/PUT /api/v1/settings/subscription-rules`，支持在面板直接维护强制直连域名、强制代理域名与代理通道 QUIC 开关，并自动同步至 Clash `rules`、`fake-ip-filter` 与 `nameserver-policy`；订阅链接弹窗新增 Clash 配置实时预览与一键复制。
+
+### 优化
+- **界面与移动端体验**：保持原有日/夜间视觉风格与无边框按钮规范，精简系统状态卡片与静态代理出口模块（新增单行出口检测按钮与地理/ASN 展示），优化窄屏移动端弹窗与流量卡片排版。
+
 ## [v1.1.15] - 2026-12-30
 
 ### 变更与修复

@@ -284,6 +284,28 @@ func (s *Store) migrate(ctx context.Context) error {
 			 WHERE EXISTS (SELECT 1 FROM nodes WHERE protocol = 'naive')`,
 			`DELETE FROM nodes WHERE protocol = 'naive'`,
 		},
+		{
+			`INSERT INTO system_events(level, code, message, created_at)
+			 SELECT 'info', 'vpngate_removed',
+			        'VPNGate 模块已移除，相关临时节点与出口已自动清理', CAST(strftime('%s', 'now') AS INTEGER)
+			 WHERE EXISTS (SELECT 1 FROM outbounds WHERE managed_kind = 'vpngate')`,
+			`DELETE FROM nodes WHERE outbound_id IN (SELECT id FROM outbounds WHERE managed_kind = 'vpngate')`,
+			`DROP TABLE IF EXISTS vpngate_exits`,
+			`DROP TABLE IF EXISTS vpngate_candidates`,
+			`DELETE FROM outbounds WHERE managed_kind = 'vpngate'`,
+			`CREATE TABLE IF NOT EXISTS traffic_state (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				iface TEXT NOT NULL DEFAULT '',
+				last_rx INTEGER NOT NULL DEFAULT 0,
+				last_tx INTEGER NOT NULL DEFAULT 0,
+				cycle_key TEXT NOT NULL DEFAULT '',
+				cycle_rx INTEGER NOT NULL DEFAULT 0,
+				cycle_tx INTEGER NOT NULL DEFAULT 0,
+				total_rx INTEGER NOT NULL DEFAULT 0,
+				total_tx INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL DEFAULT 0
+			)`,
+		},
 	}
 
 	var current int
@@ -740,291 +762,64 @@ func (s *Store) RestoreOutbound(ctx context.Context, outbound model.Outbound) er
 	return normalizeWriteError(err)
 }
 
-func (s *Store) ReplaceVPNGateCandidates(ctx context.Context, candidates []model.VPNGateCandidate) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM vpngate_candidates`); err != nil {
-		return err
-	}
-	for _, candidate := range candidates {
-		encrypted, err := s.sealer.Seal([]byte(candidate.OpenVPNConfig))
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO vpngate_candidates(
-			 host_name, ip, score, ping, speed, country_long, country_short,
-			 num_sessions, uptime, config_enc, fetched_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			candidate.HostName, candidate.IP, candidate.Score, candidate.Ping, candidate.Speed,
-			candidate.CountryLong, candidate.CountryShort, candidate.NumSessions, candidate.Uptime,
-			encrypted, candidate.FetchedAt.Unix(),
-		); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+type TrafficState struct {
+	Interface string
+	LastRX    uint64
+	LastTX    uint64
+	CycleKey  string
+	CycleRX   uint64
+	CycleTX   uint64
+	TotalRX   uint64
+	TotalTX   uint64
+	UpdatedAt time.Time
 }
 
-func (s *Store) ListVPNGateCandidates(ctx context.Context) ([]model.VPNGateCandidate, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT host_name, ip, score, ping, speed, country_long, country_short,
-		        num_sessions, uptime, config_enc, fetched_at
-		 FROM vpngate_candidates ORDER BY score DESC, speed DESC`,
+func (s *Store) TrafficState(ctx context.Context) (TrafficState, bool, error) {
+	var state TrafficState
+	var updatedAt int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT iface, last_rx, last_tx, cycle_key, cycle_rx, cycle_tx, total_rx, total_tx, updated_at
+		 FROM traffic_state WHERE id = 1`,
+	).Scan(
+		&state.Interface, &state.LastRX, &state.LastTX,
+		&state.CycleKey, &state.CycleRX, &state.CycleTX,
+		&state.TotalRX, &state.TotalTX, &updatedAt,
 	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TrafficState{}, false, nil
+	}
 	if err != nil {
-		return nil, err
+		return TrafficState{}, false, err
 	}
-	defer rows.Close()
-	var candidates []model.VPNGateCandidate
-	for rows.Next() {
-		candidate, err := s.scanVPNGateCandidate(rows)
-		if err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, candidate)
+	if updatedAt > 0 {
+		state.UpdatedAt = time.Unix(updatedAt, 0).UTC()
 	}
-	if candidates == nil {
-		candidates = make([]model.VPNGateCandidate, 0)
-	}
-	return candidates, rows.Err()
+	return state, true, nil
 }
 
-func (s *Store) VPNGateCandidate(ctx context.Context, hostName string) (model.VPNGateCandidate, error) {
-	return s.scanVPNGateCandidate(s.db.QueryRowContext(ctx,
-		`SELECT host_name, ip, score, ping, speed, country_long, country_short,
-		        num_sessions, uptime, config_enc, fetched_at
-		 FROM vpngate_candidates WHERE host_name = ?`, hostName,
-	))
-}
-
-func (s *Store) scanVPNGateCandidate(row scanner) (model.VPNGateCandidate, error) {
-	var candidate model.VPNGateCandidate
-	var encrypted string
-	var fetchedAt int64
-	if err := row.Scan(
-		&candidate.HostName, &candidate.IP, &candidate.Score, &candidate.Ping, &candidate.Speed,
-		&candidate.CountryLong, &candidate.CountryShort, &candidate.NumSessions,
-		&candidate.Uptime, &encrypted, &fetchedAt,
-	); err != nil {
-		return candidate, err
+func (s *Store) SaveTrafficState(ctx context.Context, state TrafficState) error {
+	now := state.UpdatedAt.Unix()
+	if state.UpdatedAt.IsZero() {
+		now = time.Now().Unix()
 	}
-	plain, err := s.sealer.Open(encrypted)
-	if err != nil {
-		return candidate, err
-	}
-	candidate.OpenVPNConfig = string(plain)
-	candidate.HasOpenVPN = candidate.OpenVPNConfig != ""
-	candidate.FetchedAt = time.Unix(fetchedAt, 0).UTC()
-	return candidate, nil
-}
-
-func (s *Store) CreateVPNGateExit(
-	ctx context.Context, outbound model.Outbound, exit model.VPNGateExit,
-) (model.VPNGateExit, error) {
-	encrypted, err := s.encryptJSON(map[string]string{
-		"username": outbound.Username,
-		"password": outbound.Password,
-	})
-	if err != nil {
-		return exit, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return exit, err
-	}
-	defer tx.Rollback()
-	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx,
-		`INSERT INTO outbounds(name, type, server, port, enabled, credential_enc,
-		 managed_kind, status, observed_ip, country, asn, last_error,
-		 last_checked_at, created_at, updated_at)
-		 VALUES(?, 'socks5', ?, ?, 1, ?, 'vpngate', 'unchecked', '', ?, '', '', NULL, ?, ?)`,
-		outbound.Name, outbound.Server, outbound.Port, encrypted, outbound.Country, now, now,
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO traffic_state(id, iface, last_rx, last_tx, cycle_key, cycle_rx, cycle_tx, total_rx, total_tx, updated_at)
+		 VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   iface = excluded.iface,
+		   last_rx = excluded.last_rx,
+		   last_tx = excluded.last_tx,
+		   cycle_key = excluded.cycle_key,
+		   cycle_rx = excluded.cycle_rx,
+		   cycle_tx = excluded.cycle_tx,
+		   total_rx = excluded.total_rx,
+		   total_tx = excluded.total_tx,
+		   updated_at = excluded.updated_at`,
+		state.Interface, state.LastRX, state.LastTX,
+		state.CycleKey, state.CycleRX, state.CycleTX,
+		state.TotalRX, state.TotalTX, now,
 	)
-	if err != nil {
-		return exit, normalizeWriteError(err)
-	}
-	exit.OutboundID, err = result.LastInsertId()
-	if err != nil {
-		return exit, err
-	}
-	result, err = tx.ExecContext(ctx,
-		`INSERT INTO vpngate_exits(
-		 outbound_id, slot, name, country, candidate_host_name, candidate_ip,
-		 remote_protocol, remote_port, namespace, local_address, local_port,
-		 status, observed_ip, last_error, failure_policy, permanent, expires_at,
-		 last_checked_at, created_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		exit.OutboundID, exit.Slot, exit.Name, exit.Country, exit.CandidateHostName,
-		exit.CandidateIP, exit.RemoteProtocol, exit.RemotePort, exit.Namespace,
-		exit.LocalAddress, exit.LocalPort, exit.Status, exit.ObservedIP, exit.LastError,
-		exit.FailurePolicy, boolInt(exit.Permanent), nullableTime(exit.ExpiresAt),
-		nullableTime(exit.LastCheckedAt), now, now,
-	)
-	if err != nil {
-		return exit, normalizeWriteError(err)
-	}
-	exit.ID, err = result.LastInsertId()
-	if err != nil {
-		return exit, err
-	}
-	if err := tx.Commit(); err != nil {
-		return exit, err
-	}
-	return s.VPNGateExit(ctx, exit.ID)
-}
-
-func (s *Store) ListVPNGateExits(ctx context.Context) ([]model.VPNGateExit, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, outbound_id, slot, name, country, candidate_host_name, candidate_ip,
-		        remote_protocol, remote_port, namespace, local_address, local_port,
-		        status, observed_ip, last_error, failure_policy, permanent, expires_at,
-		        last_checked_at, created_at, updated_at
-		 FROM vpngate_exits ORDER BY slot`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var exits []model.VPNGateExit
-	for rows.Next() {
-		exit, err := scanVPNGateExit(rows)
-		if err != nil {
-			return nil, err
-		}
-		exits = append(exits, exit)
-	}
-	if exits == nil {
-		exits = make([]model.VPNGateExit, 0)
-	}
-	return exits, rows.Err()
-}
-
-func (s *Store) VPNGateExit(ctx context.Context, id int64) (model.VPNGateExit, error) {
-	return scanVPNGateExit(s.db.QueryRowContext(ctx,
-		`SELECT id, outbound_id, slot, name, country, candidate_host_name, candidate_ip,
-		        remote_protocol, remote_port, namespace, local_address, local_port,
-		        status, observed_ip, last_error, failure_policy, permanent, expires_at,
-		        last_checked_at, created_at, updated_at
-		 FROM vpngate_exits WHERE id = ?`, id,
-	))
-}
-
-func scanVPNGateExit(row scanner) (model.VPNGateExit, error) {
-	var exit model.VPNGateExit
-	var permanent int
-	var expiresAt, checkedAt sql.NullInt64
-	var createdAt, updatedAt int64
-	if err := row.Scan(
-		&exit.ID, &exit.OutboundID, &exit.Slot, &exit.Name, &exit.Country,
-		&exit.CandidateHostName, &exit.CandidateIP, &exit.RemoteProtocol, &exit.RemotePort,
-		&exit.Namespace, &exit.LocalAddress, &exit.LocalPort, &exit.Status,
-		&exit.ObservedIP, &exit.LastError, &exit.FailurePolicy, &permanent,
-		&expiresAt, &checkedAt, &createdAt, &updatedAt,
-	); err != nil {
-		return exit, err
-	}
-	exit.Permanent = permanent == 1
-	exit.CreatedAt = time.Unix(createdAt, 0).UTC()
-	exit.UpdatedAt = time.Unix(updatedAt, 0).UTC()
-	if expiresAt.Valid {
-		value := time.Unix(expiresAt.Int64, 0).UTC()
-		exit.ExpiresAt = &value
-	}
-	if checkedAt.Valid {
-		value := time.Unix(checkedAt.Int64, 0).UTC()
-		exit.LastCheckedAt = &value
-	}
-	return exit, nil
-}
-
-func (s *Store) UpdateVPNGateExit(ctx context.Context, exit model.VPNGateExit) error {
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE vpngate_exits SET name = ?, country = ?, candidate_host_name = ?,
-		 candidate_ip = ?, remote_protocol = ?, remote_port = ?, status = ?,
-		 observed_ip = ?, last_error = ?, failure_policy = ?, permanent = ?,
-		 expires_at = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`,
-		exit.Name, exit.Country, exit.CandidateHostName, exit.CandidateIP,
-		exit.RemoteProtocol, exit.RemotePort, exit.Status, exit.ObservedIP,
-		exit.LastError, exit.FailurePolicy, boolInt(exit.Permanent),
-		nullableTime(exit.ExpiresAt), nullableTime(exit.LastCheckedAt),
-		time.Now().Unix(), exit.ID,
-	)
-	if err != nil {
-		return normalizeWriteError(err)
-	}
-	affected, _ := result.RowsAffected()
-	if affected == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
-func (s *Store) UpdateVPNGateExitAndHealth(
-	ctx context.Context, exit model.VPNGateExit, healthy bool,
-) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx,
-		`UPDATE vpngate_exits SET name = ?, country = ?, candidate_host_name = ?,
-		 candidate_ip = ?, remote_protocol = ?, remote_port = ?, status = ?,
-		 observed_ip = ?, last_error = ?, failure_policy = ?, permanent = ?,
-		 expires_at = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`,
-		exit.Name, exit.Country, exit.CandidateHostName, exit.CandidateIP,
-		exit.RemoteProtocol, exit.RemotePort, exit.Status, exit.ObservedIP,
-		exit.LastError, exit.FailurePolicy, boolInt(exit.Permanent),
-		nullableTime(exit.ExpiresAt), nullableTime(exit.LastCheckedAt), now, exit.ID,
-	)
-	if err != nil {
-		return normalizeWriteError(err)
-	}
-	if affected, _ := result.RowsAffected(); affected == 0 {
-		return sql.ErrNoRows
-	}
-	status, observedIP, lastError := "healthy", exit.ObservedIP, ""
-	if !healthy {
-		status, observedIP, lastError = "unhealthy", "", exit.LastError
-	}
-	result, err = tx.ExecContext(ctx,
-		`UPDATE outbounds SET status = ?, observed_ip = ?, country = ?,
-		 last_error = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`,
-		status, observedIP, exit.Country, lastError,
-		nullableTime(exit.LastCheckedAt), now, exit.OutboundID,
-	)
-	if err != nil {
-		return normalizeWriteError(err)
-	}
-	if affected, _ := result.RowsAffected(); affected == 0 {
-		return sql.ErrNoRows
-	}
-	return tx.Commit()
-}
-
-func (s *Store) DeleteVPNGateExit(ctx context.Context, id int64) error {
-	exit, err := s.VPNGateExit(ctx, id)
-	if err != nil {
-		return err
-	}
-	result, err := s.db.ExecContext(ctx, `DELETE FROM outbounds WHERE id = ?`, exit.OutboundID)
-	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "foreign key constraint") {
-			return fmt.Errorf("%w: VPNGate outbound is in use", ErrConflict)
-		}
-		return err
-	}
-	affected, _ := result.RowsAffected()
-	if affected == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return err
 }
 
 func (s *Store) ListNodes(ctx context.Context) ([]model.Node, error) {

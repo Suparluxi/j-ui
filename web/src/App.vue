@@ -33,53 +33,14 @@ interface OutboundRecord {
   id: number; name: string; type: "socks5" | "http"; server: string; port: number;
   enabled: boolean; hasCredential: boolean; status: string; observedIp?: string;
   country?: string; asn?: string; lastError?: string; lastCheckedAt?: string;
-  managedKind: "manual" | "vpngate";
-}
-interface VPNGateExit {
-  id: number; outboundId: number; slot: number; name: string; country: string;
-  candidateHostName?: string; candidateIp?: string; namespace: string;
-  localAddress: string; localPort: number; status: string; observedIp?: string;
-  lastError?: string; failurePolicy: "block" | "auto_swap"; permanent: boolean;
-  expiresAt?: string; lastCheckedAt?: string;
-}
-interface VPNGateRegion { code: string; name: string; nameZh?: string; count?: number; availableCount?: number }
-interface VPNGateCandidate {
-  hostName: string; ip: string; score: number; ping: number; speed: number;
-  countryLong: string; countryShort: string; numVpnSessions: number; hasOpenVpn: boolean; fetchedAt?: string;
-}
-interface VPNGateInspection {
-  candidateHostName: string; candidateIp: string; provider: string; checkedAt: string;
-  vpngate: { score: number; pingMs: number; speedBitsPerSecond: number; numVpnSessions: number; uptimeSeconds: number; fetchedAt: string };
-  lookup: {
-    ip: string; country?: string; countryCode?: string; region?: string; city?: string;
-    registeredCountry?: string; registeredCountryCode?: string; trustScore?: number;
-    isResidential: boolean; isDatacenter: boolean; isPublicService: boolean; isMobile: boolean;
-    isVpn: boolean; isProxy: boolean; isTor: boolean; isAbuser: boolean; isCrawler: boolean;
-    companyType?: string; asnKind?: string; cidr?: string;
-    range: { first?: string; last?: string; count?: number };
-    asnIpv4Count?: number; estimatedBandwidth?: string; asnAllocated?: string; rpkiStatus?: string;
-    intelligence: { threats?: { label: string; severity?: string }[]; abuserLevel?: string; abuserScoreRaw?: string; httpblThreat?: number };
-    connection: { asn?: string; asName?: string; org?: string; isp?: string; companyName?: string };
-  };
-}
-interface ResidentialNodeJob {
-  id: string;
-  status: "queued" | "running" | "succeeded" | "failed";
-  message: string;
-  createdAt: string;
-  updatedAt: string;
-  node?: NodeRecord;
-  uri?: string;
-  source?: string;
-  country?: string;
-  exitId?: number;
-  reusedExit?: boolean;
-  expiresAt?: string;
-  error?: ApiError;
+  managedKind: string;
 }
 type SubscriptionFormat = "base64" | "v2rayn" | "shadowrocket" | "clash" | "singbox";
 type ClashSubscriptionProfile = "split" | "global";
+type OutboundStrategy = "prefer_ipv4" | "ipv4_only" | "as_is";
+type TrafficBillingMode = "bidirectional" | "upload_only" | "max";
 type Language = "zh-CN" | "en";
+
 interface SubscriptionInfo {
   token: string;
   base64Path: string;
@@ -89,20 +50,57 @@ interface SubscriptionInfo {
   clashGlobalPath?: string;
   singBoxPath: string;
 }
+interface TrafficSettings {
+  resetDay: number;
+  billingMode: TrafficBillingMode;
+  quotaBytes: number;
+  calibrationBytes: number;
+}
+interface SubscriptionRules {
+  directDomains: string[];
+  proxyDomains: string[];
+  blockQuic: boolean;
+}
+interface SubscriptionPreview {
+  format: string;
+  valid: boolean;
+  items: number;
+  content: string;
+}
 interface Status {
   cpuPercent: number;
   memory: { usedBytes: number; totalBytes: number; percent: number };
   disk: { usedBytes: number; totalBytes: number; percent: number };
   network: {
-    uploadBytesPerSecond: number; downloadBytesPerSecond: number;
-    uploadTotalBytes: number; downloadTotalBytes: number;
+    interface?: string;
+    uploadBytesPerSecond: number;
+    downloadBytesPerSecond: number;
+    uploadTotalBytes: number;
+    downloadTotalBytes: number;
+    cycleUsedBytes?: number;
+    cycleRxBytes?: number;
+    cycleTxBytes?: number;
+    cycleQuotaBytes?: number;
+    billingMode?: TrafficBillingMode;
+    resetDay?: number;
+    cycleStart?: string;
+    calibrationBytes?: number;
+    allTimeRxBytes?: number;
+    allTimeTxBytes?: number;
   };
   uptimeSeconds: number;
   load: number[];
-  services: { jui: string; singBox: string; openVPN: string; singBoxVersion: string; configVersion: number };
+  services: {
+    jui: string;
+    singBox: string;
+    singBoxVersion: string;
+    configVersion: number;
+    outboundStrategy?: OutboundStrategy;
+  };
   nodes: { total: number; enabled: number; faulted: number };
-  exits: { total: number; running: number; faulted: number };
 }
+
+const BYTES_PER_GIB = 1024 * 1024 * 1024;
 
 const loading = ref(true);
 const argoGuideUrl = "https://github.com/Suparluxi/j-ui/blob/main/docs/argo-quickstart.zh-CN.md";
@@ -112,9 +110,12 @@ const error = ref("");
 const notice = ref("");
 const residentialError = ref("");
 const showSystemSettings = ref(false);
+const showTrafficModal = ref(false);
 const showLogs = ref(false);
 const showSubscriptionLinks = ref(false);
 const showSubscriptionQR = ref(false);
+const showSubscriptionRules = ref(false);
+const showClashPreview = ref(false);
 const qrSubscriptionFormat = ref<SubscriptionFormat>("base64");
 const clashSubscriptionProfile = ref<ClashSubscriptionProfile>("split");
 const login = reactive({ username: "", password: "" });
@@ -137,21 +138,43 @@ const protocolPrerequisitesDraft = reactive<ProtocolPrerequisites>({
 });
 const nodes = ref<NodeRecord[]>([]);
 const outbounds = ref<OutboundRecord[]>([]);
-const vpnGateRegions = ref<VPNGateRegion[]>([]);
-const vpnGateCandidates = ref<VPNGateCandidate[]>([]);
-const vpnGateRefreshing = ref(false);
-const vpnGateInspecting = ref(false);
-const vpnGateInspection = ref<VPNGateInspection | null>(null);
-const vpnGateInspectionCollapsed = ref(false);
+const checkingOutboundId = ref<number | null>(null);
 const residentialCreating = ref(false);
-const residentialJob = ref<ResidentialNodeJob | null>(null);
 const residentialForm = reactive({
-  source: "vpngate" as "vpngate" | "manual", nodeId: 0, country: "JP",
-  candidateHostName: "", durationMinutes: 30,
-  failurePolicy: "auto_swap" as "block" | "auto_swap",
-  type: "socks5" as "socks5" | "http", server: "", port: 1080,
-  username: "", password: ""
+  nodeId: 0,
+  type: "socks5" as "socks5" | "http",
+  server: "",
+  port: 1080,
+  username: "",
+  password: ""
 });
+const outboundStrategy = ref<OutboundStrategy>("prefer_ipv4");
+const outboundStrategyDraft = ref<OutboundStrategy>("prefer_ipv4");
+const trafficForm = reactive({
+  resetDay: 1,
+  billingMode: "bidirectional" as TrafficBillingMode,
+  quotaGB: 0,
+  calibratedUsedGB: ""
+});
+const trafficError = ref("");
+const trafficSaving = ref(false);
+const subscriptionRules = reactive<SubscriptionRules>({
+  directDomains: [],
+  proxyDomains: [],
+  blockQuic: true
+});
+const rulesForm = reactive({
+  directText: "",
+  proxyText: "",
+  blockQuic: true
+});
+const rulesError = ref("");
+const rulesSaving = ref(false);
+const clashPreviewLoading = ref(false);
+const clashPreviewContent = ref("");
+const clashPreviewError = ref("");
+const clashPreviewCopied = ref(false);
+
 const status = ref<Status | null>(null);
 const systemInfo = ref<Record<string, string | boolean>>({});
 const subscription = ref<SubscriptionInfo | null>(null);
@@ -169,62 +192,32 @@ const eventsConnected = ref(false);
 const eventsHealthKnown = ref(false);
 const publicAddressBlurred = ref(readAddressBlurPreference());
 const theme = ref<"light" | "dark">(readThemePreference());
-const countdownClock = ref(Date.now());
-const chineseRegionNames = new Intl.DisplayNames(["zh-CN"], { type: "region" });
+
 const regularNodes = computed(() => nodes.value.filter(node => !temporarySource(node)));
 const residentialEligibleNodes = computed(() => regularNodes.value.filter(node => node.protocol !== "vless_argo"));
-const temporaryNodes = computed(() => {
-  const now = countdownClock.value;
-  return nodes.value.filter(node => {
-    const source = temporarySource(node);
-    if (!source) return false;
-    if (source !== "vpngate") return true;
-    const expiry = temporaryExpiryMilliseconds(node);
-    return expiry === null || !Number.isFinite(expiry) || expiry > now;
-  });
-});
+const temporaryNodes = computed(() => nodes.value.filter(node => Boolean(temporarySource(node))));
 const residentialNodeOptions = computed(() => residentialEligibleNodes.value.map(node => ({
   value: node.id, label: `${node.name} · ${protocolLabel(node.protocol)} · ${node.port}`
 })));
-const vpnGateRegionOptions = computed(() => (vpnGateRegions.value.length ? vpnGateRegions.value : [
-  { code: "JP", name: "Japan", count: 0, availableCount: 0 }
-]).map(region => ({
-  value: region.code,
-  label: language.value === "en"
-    ? `${region.code} · ${region.name} · Total ${region.count ?? 0}`
-    : `${region.code} · ${region.name}${regionChineseName(region) ? `（${regionChineseName(region)}）` : ""} · 总计 ${region.count ?? 0}`
-})));
-const vpnGateCandidateOptions = computed(() => vpnGateCandidates.value.map(candidate => ({
-  value: candidate.hostName,
-  label: `${candidate.ip} · ${candidate.ping > 0 ? `${candidate.ping} ms` : tr("延迟未知", "Ping unknown")} · ${speedMbps(candidate.speed)}`
-})));
-const selectedVPNGateCandidate = computed(() => vpnGateCandidates.value.find(
-  candidate => candidate.hostName === residentialForm.candidateHostName
-));
-const activeVPNGateInspection = computed(() => {
-  const inspection = vpnGateInspection.value;
-  const candidate = selectedVPNGateCandidate.value;
-  return inspection && candidate &&
-    inspection.candidateHostName === candidate.hostName && inspection.candidateIp === candidate.ip
-    ? inspection : null;
-});
-const residentialDurationOptions = computed(() => [
-  { value: 30, label: tr("30 分钟", "30 minutes") }, { value: 60, label: tr("1 小时", "1 hour") },
-  { value: 120, label: tr("2 小时", "2 hours") }, { value: 360, label: tr("6 小时", "6 hours") },
-  { value: 720, label: tr("12 小时", "12 hours") }, { value: 1440, label: tr("24 小时", "24 hours") },
-  { value: 0, label: tr("永久", "Permanent") }
-]);
-const failurePolicyOptions = computed(() => [
-  { value: "auto_swap", label: tr("自动更换同国家候选（推荐）", "Automatically switch within the same country (recommended)") },
-  { value: "block", label: tr("故障后立即阻断", "Block on failure") }
-]);
 const proxyTypeOptions = [
-  { value: "socks5", label: "SOCKS5" }, { value: "http", label: "HTTP CONNECT" }
+  { value: "socks5", label: "SOCKS5" },
+  { value: "http", label: "HTTP CONNECT" }
 ];
 const languageOptions = [
   { value: "zh-CN", label: "简体中文" },
   { value: "en", label: "English" }
 ];
+const outboundStrategyOptions = computed(() => [
+  { value: "prefer_ipv4", label: tr("优先 IPv4（推荐，避免 IPv6 漂移）", "Prefer IPv4 (Recommended)") },
+  { value: "ipv4_only", label: tr("仅 IPv4（彻底屏蔽出站 IPv6）", "IPv4 Only") },
+  { value: "as_is", label: tr("系统默认双栈", "System Default (Dual-Stack)") }
+]);
+const trafficBillingModeOptions = computed(() => [
+  { value: "bidirectional", label: tr("双向合计（入站 + 出站）", "Bidirectional (In + Out)") },
+  { value: "upload_only", label: tr("仅统计出站上传", "Upload Only (Outbound)") },
+  { value: "max", label: tr("取入站/出站较大值", "Max of In / Out") }
+]);
+
 const countryNamesZh: Record<string, string> = {
   AR: "阿根廷", AU: "澳大利亚", AT: "奥地利", BE: "比利时", BR: "巴西", CA: "加拿大",
   CL: "智利", CN: "中国", CO: "哥伦比亚", CZ: "捷克", DK: "丹麦", FI: "芬兰", FR: "法国",
@@ -236,6 +229,7 @@ const countryNamesZh: Record<string, string> = {
   GB: "英国", US: "美国", VN: "越南"
 };
 const isoCountryCodes = `AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW`.split(" ");
+
 function flagEmoji(code: string) {
   return String.fromCodePoint(...Array.from(code, letter => 127397 + letter.charCodeAt(0)));
 }
@@ -261,10 +255,6 @@ const countryOptions = computed(() => {
   });
 });
 
-function regionChineseName(region: VPNGateRegion) {
-  const generated = chineseRegionNames.of(region.code.toUpperCase());
-  return region.nameZh || countryNamesZh[region.code] || (generated !== region.code ? generated : "") || "";
-}
 const subscriptionProfiles = computed<Array<{
   format: SubscriptionFormat; icon: string; label: string; description: string
 }>>(() => [
@@ -281,12 +271,14 @@ const subscriptionProfiles = computed<Array<{
   },
   { format: "singbox", icon: "📦", label: "sing-box", description: tr("sing-box JSON 配置", "sing-box JSON configuration") }
 ]);
+
 const countryCode = computed(() => String(systemInfo.value.countryCode || "").toUpperCase());
 const countryFlag = computed(() => {
   const code = countryCode.value;
   if (!/^[A-Z]{2}$/.test(code)) return "🌐";
   return flagEmoji(code);
 });
+
 const publicAddresses = computed(() => {
   const configured = publicHost.value.trim().replace(/^\[|\]$/g, "");
   let ipv4 = String(systemInfo.value.ipv4 || "");
@@ -304,12 +296,43 @@ const publicAddresses = computed(() => {
     ipv6 ? { label: "IPv6", value: ipv6 } : null
   ].filter((entry): entry is { label: string; value: string } => entry !== null);
 });
+
+const cycleRxBytes = computed(() => status.value?.network.cycleRxBytes ?? status.value?.network.downloadTotalBytes ?? 0);
+const cycleTxBytes = computed(() => status.value?.network.cycleTxBytes ?? status.value?.network.uploadTotalBytes ?? 0);
+const cycleUsedBytes = computed(() => {
+  if (status.value?.network.cycleUsedBytes !== undefined) return status.value.network.cycleUsedBytes;
+  return cycleRxBytes.value + cycleTxBytes.value;
+});
+const cycleQuotaBytes = computed(() => status.value?.network.cycleQuotaBytes ?? 0);
+const trafficQuotaPercent = computed(() => {
+  if (cycleQuotaBytes.value <= 0) return 0;
+  return (cycleUsedBytes.value / cycleQuotaBytes.value) * 100;
+});
+const trafficSummaryDetail = computed(() => {
+  const used = bytes(cycleUsedBytes.value);
+  const start = status.value?.network.cycleStart || "";
+  const parts: string[] = [];
+  if (cycleQuotaBytes.value > 0) {
+    parts.push(`${used} / ${bytes(cycleQuotaBytes.value)}`);
+  } else {
+    parts.push(used);
+  }
+  if (start) {
+    parts.push(tr(`周期起 ${start}`, `Since ${start}`));
+  }
+  return parts.join(" · ");
+});
+const trafficUsageHeadline = computed(() => {
+  if (cycleQuotaBytes.value > 0) return `${trafficQuotaPercent.value.toFixed(1)}%`;
+  return bytes(cycleUsedBytes.value);
+});
+
 let lastEventAt = 0;
 let eventSource: EventSource | null = null;
 let eventWatchdog: number | null = null;
-let countdownTimer: number | null = null;
 let noticeTimer: number | null = null;
 let subscriptionCopyTimer: number | null = null;
+let previewCopyTimer: number | null = null;
 
 watch(notice, value => {
   if (noticeTimer !== null) window.clearTimeout(noticeTimer);
@@ -380,15 +403,14 @@ function scrollToTop() {
 }
 
 onMounted(() => {
-  countdownTimer = window.setInterval(() => { countdownClock.value = Date.now(); }, 1000);
   void bootstrap();
 });
 onBeforeUnmount(() => {
   eventSource?.close();
   if (eventWatchdog !== null) window.clearInterval(eventWatchdog);
-  if (countdownTimer !== null) window.clearInterval(countdownTimer);
   if (noticeTimer !== null) window.clearTimeout(noticeTimer);
   if (subscriptionCopyTimer !== null) window.clearTimeout(subscriptionCopyTimer);
+  if (previewCopyTimer !== null) window.clearTimeout(previewCopyTimer);
 });
 
 async function bootstrap() {
@@ -456,8 +478,11 @@ async function finishSetup() {
 
 async function refreshAll() {
   const results = await Promise.allSettled([
-    loadNodes(), loadOutbounds(), loadVPNGate(), loadStatus(), loadSubscription(), loadSystemInfo(),
-    loadServerName(), loadPublicHost(), loadNodePortSettings(), loadProtocolPrerequisites()
+    loadNodes(), loadOutbounds(), loadStatus(), loadSubscription(), loadSystemInfo(),
+    loadServerName(), loadPublicHost(), loadNodePortSettings(), loadProtocolPrerequisites(),
+    loadTrafficSettings().catch(() => undefined),
+    loadOutboundStrategy().catch(() => undefined),
+    loadSubscriptionRules().catch(() => undefined)
   ]);
   const failed = results.find(result => result.status === "rejected");
   if (failed?.status === "rejected") throw failed.reason;
@@ -481,81 +506,9 @@ async function loadOutbounds() {
   outbounds.value = await request<OutboundRecord[]>("/api/v1/outbounds");
 }
 
-async function loadVPNGate() {
-  const [regionsResult, candidatesResult] = await Promise.allSettled([
-    request<VPNGateRegion[]>('/api/v1/vpngate/regions'),
-    request<VPNGateCandidate[]>(`/api/v1/vpngate/nodes?country=${encodeURIComponent(residentialForm.country)}`)
-  ]);
-  if (regionsResult.status === "fulfilled") vpnGateRegions.value = regionsResult.value;
-  if (candidatesResult.status === "fulfilled") {
-    vpnGateCandidates.value = candidatesResult.value;
-    selectFirstAvailableCandidate();
-  }
-  if (regionsResult.status === "rejected" && candidatesResult.status === "rejected") {
-    throw candidatesResult.reason;
-  }
-}
-
-async function loadVPNGateCandidates() {
-  vpnGateCandidates.value = await request<VPNGateCandidate[]>(
-    `/api/v1/vpngate/nodes?country=${encodeURIComponent(residentialForm.country)}`
-  );
-  selectFirstAvailableCandidate();
-}
-
-function selectFirstAvailableCandidate() {
-  if (!vpnGateCandidates.value.some(candidate => candidate.hostName === residentialForm.candidateHostName)) {
-    residentialForm.candidateHostName = vpnGateCandidates.value[0]?.hostName ?? "";
-  }
-}
-
 function changeManualProxyType(value: string | number) {
   residentialForm.type = value === "http" ? "http" : "socks5";
   residentialForm.port = residentialForm.type === "socks5" ? 1080 : 8080;
-}
-
-async function changeVPNGateCountry() {
-  residentialError.value = "";
-  residentialForm.candidateHostName = "";
-  vpnGateInspection.value = null;
-  vpnGateInspectionCollapsed.value = false;
-  await act(loadVPNGateCandidates);
-}
-
-async function refreshVPNGate() {
-  residentialError.value = "";
-  vpnGateInspection.value = null;
-  vpnGateInspectionCollapsed.value = false;
-  vpnGateRefreshing.value = true;
-  try {
-    await act(async () => {
-      const result = await request<{ count: number }>("/api/v1/vpngate/refresh", { method: "POST" });
-      await loadVPNGate();
-      notice.value = language.value === "en" ? `Refreshed ${result.count} VPNGate candidates` : `已刷新 ${result.count} 个 VPNGate 候选`;
-    });
-  } finally {
-    vpnGateRefreshing.value = false;
-    await loadVPNGate().catch(() => undefined);
-  }
-}
-
-async function inspectVPNGateIP() {
-  const candidate = selectedVPNGateCandidate.value;
-  if (!candidate) return;
-  residentialError.value = "";
-  vpnGateInspecting.value = true;
-  try {
-    await act(async () => {
-      vpnGateInspection.value = await request<VPNGateInspection>(
-        "/api/v1/vpngate/inspect",
-        { method: "POST", body: JSON.stringify({ hostName: candidate.hostName }) }
-      );
-      vpnGateInspectionCollapsed.value = false;
-      notice.value = tr("IP 信息检测完成", "IP information check completed");
-    });
-  } finally {
-    vpnGateInspecting.value = false;
-  }
 }
 
 function normalizeManualProxyEndpoint() {
@@ -569,91 +522,37 @@ function normalizeManualProxyEndpoint() {
   residentialForm.port = port;
 }
 
-async function waitForResidentialNodeJob(jobId: string): Promise<ResidentialNodeJob> {
-  let networkFailures = 0;
-  for (let attempt = 0; attempt < 360; attempt += 1) {
-    try {
-      const job = await request<ResidentialNodeJob>(
-        `/api/v1/residential-nodes/jobs/${encodeURIComponent(jobId)}`
-      );
-      residentialJob.value = job;
-      networkFailures = 0;
-      if (job.status === "succeeded") return job;
-      if (job.status === "failed") {
-        throw job.error ?? {
-          code: "residential_job_failed",
-          message: job.message || tr("住宅节点创建失败", "Failed to create residential node")
-        } satisfies ApiError;
-      }
-    } catch (caught) {
-      const apiError = caught as Partial<ApiError>;
-      if (apiError.code && apiError.message) throw caught;
-      networkFailures += 1;
-      if (networkFailures >= 5) {
-        // Provisioning is deliberately detached from the browser request. A
-        // tunnel setup can briefly interrupt the management connection, but
-        // the VPS job must keep polling until it reports a terminal state.
-        if (residentialJob.value) {
-          residentialJob.value = {
-            ...residentialJob.value,
-            status: "running",
-            message: tr(
-              "管理端连接暂时中断，正在等待 VPS 后台任务完成…",
-              "The management connection is temporarily interrupted; waiting for the VPS task to finish…"
-            )
-          };
-        }
-      }
-    }
-    await new Promise<void>(resolve => window.setTimeout(resolve, 1000));
-  }
-  throw {
-    code: "residential_job_timeout",
-    message: tr("创建任务等待超时，请刷新页面查看节点状态", "The creation task timed out; refresh to check the node status")
-  } satisfies ApiError;
-}
-
 async function createResidentialNode() {
   residentialError.value = "";
   error.value = "";
   notice.value = "";
-  residentialJob.value = null;
   residentialCreating.value = true;
   try {
-    if (residentialForm.source === "manual") normalizeManualProxyEndpoint();
-    const vpnGatePayload = {
-      nodeId: residentialForm.nodeId, country: residentialForm.country,
-      candidateHostName: residentialForm.candidateHostName,
-      durationMinutes: residentialForm.durationMinutes,
-      permanent: residentialForm.durationMinutes === 0,
-      failurePolicy: residentialForm.failurePolicy
-    };
-    const manualPayload = {
-      nodeId: residentialForm.nodeId, type: residentialForm.type,
-      server: residentialForm.server, port: residentialForm.port,
-      username: residentialForm.username, password: residentialForm.password
-    };
-    if (residentialForm.source === "vpngate") {
-      const queued = await request<ResidentialNodeJob>("/api/v1/residential-nodes/vpngate", {
-        method: "POST", body: JSON.stringify(vpnGatePayload)
-      });
-      residentialJob.value = queued;
-      await waitForResidentialNodeJob(queued.id);
-    } else {
-      await request("/api/v1/residential-nodes/manual", {
-        method: "POST", body: JSON.stringify(manualPayload)
-      });
-    }
+    normalizeManualProxyEndpoint();
+    await request("/api/v1/residential-nodes/manual", {
+      method: "POST",
+      body: JSON.stringify({
+        nodeId: residentialForm.nodeId,
+        type: residentialForm.type,
+        server: residentialForm.server,
+        port: residentialForm.port,
+        username: residentialForm.username,
+        password: residentialForm.password
+      })
+    });
+    residentialForm.server = "";
+    residentialForm.username = "";
+    residentialForm.password = "";
     const refreshResults = await Promise.allSettled([
-      loadNodes(), loadVPNGate(), loadOutbounds(), loadNodePortSettings()
+      loadNodes(), loadOutbounds(), loadNodePortSettings()
     ]);
     if (refreshResults.some(result => result.status === "rejected")) {
       notice.value = tr(
-        "住宅节点已创建，但部分列表刷新失败；请点击重试加载查看最新状态",
-        "The residential node was created, but some lists could not refresh; use Retry loading to check the latest state"
+        "静态代理节点已创建，但部分列表刷新失败；请点击刷新查看最新状态",
+        "Static proxy node created, but some lists could not refresh; use Refresh to check the latest state"
       );
     } else {
-      notice.value = tr("住宅节点已创建；可直接复制节点链接导入客户端", "Residential node created; copy its link directly into your client");
+      notice.value = tr("静态代理节点已创建；可直接复制节点链接导入客户端", "Static proxy node created; copy its link directly into your client");
     }
   } catch (caught) {
     if (isNetworkFetchError(caught)) {
@@ -663,10 +562,25 @@ async function createResidentialNode() {
       );
     } else {
       const apiError = caught as ApiError;
-      residentialError.value = apiError.message ?? tr("住宅节点创建失败", "Failed to create residential node");
+      residentialError.value = apiError.message ?? tr("静态代理节点创建失败", "Failed to create static proxy node");
     }
   } finally {
     residentialCreating.value = false;
+  }
+}
+
+async function checkOutbound(outboundId: number) {
+  checkingOutboundId.value = outboundId;
+  try {
+    await act(async () => {
+      const checked = await request<OutboundRecord>(`/api/v1/outbounds/${outboundId}/check`, { method: "POST" });
+      await loadOutbounds();
+      notice.value = checked.observedIp
+        ? tr(`出口检测正常：${checked.observedIp}`, `Exit healthy: ${checked.observedIp}`)
+        : tr("出口检测完成", "Exit check completed");
+    });
+  } finally {
+    checkingOutboundId.value = null;
   }
 }
 
@@ -674,64 +588,22 @@ async function copyTemporaryNode(node: NodeRecord) {
   await act(async () => {
     const result = await request<{ uri: string }>(`/api/v1/nodes/${node.id}/export`);
     await writeClipboardText(result.uri);
-    notice.value = tr("临时节点链接已复制", "Temporary node link copied");
+    notice.value = tr("节点链接已复制", "Node link copied");
   });
 }
 
 async function deleteTemporaryNode(node: NodeRecord) {
-  if (!confirm(language.value === "en" ? `Delete residential node “${node.name}” and its dedicated exit?` : `删除住宅节点“${node.name}”并清理其独占出口？`)) return;
+  if (!confirm(language.value === "en" ? `Delete static proxy node “${node.name}” and its dedicated exit?` : `删除静态代理节点“${node.name}”并清理其独占出口？`)) return;
   await act(async () => {
     await request(`/api/v1/residential-nodes/${node.id}`, { method: "DELETE" });
-    await Promise.all([loadNodes(), loadVPNGate(), loadOutbounds(), loadNodePortSettings()]);
-    notice.value = tr("临时节点及独占出口已删除", "Temporary node and dedicated exit deleted");
+    await Promise.all([loadNodes(), loadOutbounds(), loadNodePortSettings()]);
+    notice.value = tr("静态代理节点及独占出口已删除", "Static proxy node and dedicated exit deleted");
   });
 }
 
 function temporarySource(node: NodeRecord) {
   const source = node.settings.jui_temporary_source;
-  return source === "vpngate" || source === "manual" ? source : "";
-}
-
-function temporaryCountry(node: NodeRecord) {
-  return String(node.settings.jui_temporary_country || "").toUpperCase();
-}
-
-function temporaryExpiryMilliseconds(node: NodeRecord): number | null {
-  const value = String(node.settings.jui_temporary_expires_at || "").trim();
-  return value ? Date.parse(value) : null;
-}
-
-function temporaryCountdown(node: NodeRecord) {
-  if (temporarySource(node) === "manual") return tr("永久", "Permanent");
-  const expiry = temporaryExpiryMilliseconds(node);
-  if (expiry === null) return tr("永久", "Permanent");
-  if (!Number.isFinite(expiry)) return tr("时间未知", "Unknown");
-  const seconds = Math.max(0, Math.floor((expiry - countdownClock.value) / 1000));
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const rest = seconds % 60;
-  const clock = [hours, minutes, rest].map(value => String(value).padStart(2, "0")).join(":");
-  return days ? `${days}${tr("天", "d")} ${clock}` : clock;
-}
-
-function temporaryDurationLabel(node: NodeRecord) {
-  return temporaryExpiryMilliseconds(node) === null || temporarySource(node) === "manual"
-    ? tr("有效期", "Validity")
-    : tr("剩余时间", "Time Remaining");
-}
-
-function changeResidentialDuration(value: string | number) {
-  const duration = Number(value);
-  if (duration !== 0) {
-    residentialForm.durationMinutes = duration;
-    return;
-  }
-  const accepted = confirm(tr(
-    "永久使用 VPNGate 会持续占用一个隧道和监听端口。VPNGate 由志愿者提供，IP 可能随时失效或变化；发生故障时流量会被阻断，直到你手动删除该节点。确认继续吗？",
-    "A permanent VPNGate node keeps one tunnel and listening port active. VPNGate is volunteer-run, so its IP may fail or change at any time. Traffic is blocked on failure until you delete the node manually. Continue?"
-  ));
-  residentialForm.durationMinutes = accepted ? 0 : 30;
+  return source === "manual" ? source : "";
 }
 
 async function loadStatus() {
@@ -741,8 +613,10 @@ async function loadStatus() {
 function normalizeStatus(value: Status): Status {
   return {
     ...value,
-    services: { ...value.services, openVPN: value.services.openVPN ?? "inactive" },
-    exits: value.exits ?? { total: 0, running: 0, faulted: 0 }
+    services: {
+      ...value.services,
+      outboundStrategy: value.services.outboundStrategy ?? outboundStrategy.value
+    }
   };
 }
 
@@ -777,6 +651,178 @@ async function loadProtocolPrerequisites() {
   const result = await request<ProtocolPrerequisites>("/api/v1/settings/protocol-prerequisites");
   Object.assign(protocolPrerequisites, result);
   Object.assign(protocolPrerequisitesDraft, result);
+}
+
+function applyTrafficSettingsToForm(settings: TrafficSettings) {
+  trafficForm.resetDay = settings.resetDay || 1;
+  trafficForm.billingMode = settings.billingMode || "bidirectional";
+  trafficForm.quotaGB = settings.quotaBytes > 0 ? Number((settings.quotaBytes / BYTES_PER_GIB).toFixed(2)) : 0;
+  trafficForm.calibratedUsedGB = "";
+}
+
+async function loadTrafficSettings() {
+  const result = await request<TrafficSettings>("/api/v1/settings/traffic");
+  applyTrafficSettingsToForm(result);
+}
+
+async function openTrafficCalibration() {
+  trafficError.value = "";
+  await loadTrafficSettings().catch(() => undefined);
+  showTrafficModal.value = true;
+}
+
+async function saveTrafficSettings() {
+  trafficError.value = "";
+  trafficSaving.value = true;
+  try {
+    const resetDay = Math.trunc(Number(trafficForm.resetDay));
+    if (!Number.isFinite(resetDay) || resetDay < 1 || resetDay > 28) {
+      trafficError.value = tr("账单重置日必须在 1 到 28 之间", "Billing reset day must be between 1 and 28");
+      return;
+    }
+    const quotaGB = Number(trafficForm.quotaGB);
+    if (!Number.isFinite(quotaGB) || quotaGB < 0) {
+      trafficError.value = tr("月配额不能为负数", "Monthly quota cannot be negative");
+      return;
+    }
+    const payload: {
+      resetDay: number;
+      billingMode: TrafficBillingMode;
+      quotaBytes: number;
+      calibratedUsedBytes?: number;
+    } = {
+      resetDay,
+      billingMode: trafficForm.billingMode,
+      quotaBytes: Math.round(quotaGB * BYTES_PER_GIB)
+    };
+    const trimmedCalibration = String(trafficForm.calibratedUsedGB ?? "").trim();
+    if (trimmedCalibration !== "") {
+      const calibratedGB = Number(trimmedCalibration);
+      if (!Number.isFinite(calibratedGB) || calibratedGB < 0) {
+        trafficError.value = tr("校准流量必须是非负数字", "Calibrated traffic must be a non-negative number");
+        return;
+      }
+      payload.calibratedUsedBytes = Math.round(calibratedGB * BYTES_PER_GIB);
+    }
+    const updated = await request<TrafficSettings>("/api/v1/settings/traffic", {
+      method: "PUT",
+      body: JSON.stringify(payload)
+    });
+    applyTrafficSettingsToForm(updated);
+    await loadStatus().catch(() => undefined);
+    showTrafficModal.value = false;
+    notice.value = tr("月流量统计与校准设置已保存", "Monthly traffic settings saved");
+  } catch (caught) {
+    trafficError.value = apiErrorMessage(caught, tr("保存流量设置失败", "Failed to save traffic settings"));
+  } finally {
+    trafficSaving.value = false;
+  }
+}
+
+async function loadOutboundStrategy() {
+  const result = await request<{ strategy: OutboundStrategy }>("/api/v1/settings/outbound-strategy");
+  outboundStrategy.value = result.strategy;
+  outboundStrategyDraft.value = result.strategy;
+}
+
+async function updateOutboundStrategy() {
+  await act(async () => {
+    const result = await request<{ strategy: OutboundStrategy }>("/api/v1/settings/outbound-strategy", {
+      method: "PUT",
+      body: JSON.stringify({ strategy: outboundStrategyDraft.value })
+    });
+    outboundStrategy.value = result.strategy;
+    outboundStrategyDraft.value = result.strategy;
+    await loadStatus().catch(() => undefined);
+    notice.value = tr("原生出站 IP 策略已生效", "Native outbound IP strategy applied");
+  });
+}
+
+async function loadSubscriptionRules() {
+  const result = await request<SubscriptionRules>("/api/v1/settings/subscription-rules");
+  subscriptionRules.directDomains = result.directDomains ?? [];
+  subscriptionRules.proxyDomains = result.proxyDomains ?? [];
+  subscriptionRules.blockQuic = result.blockQuic;
+  rulesForm.directText = subscriptionRules.directDomains.join("\n");
+  rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
+  rulesForm.blockQuic = subscriptionRules.blockQuic;
+}
+
+async function openSubscriptionRules() {
+  rulesError.value = "";
+  await loadSubscriptionRules().catch(() => undefined);
+  showSubscriptionRules.value = true;
+}
+
+function parseDomainLines(text: string): string[] {
+  return text
+    .split(/[\r\n,]+/)
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
+async function saveSubscriptionRules() {
+  rulesError.value = "";
+  rulesSaving.value = true;
+  try {
+    const updated = await request<SubscriptionRules>("/api/v1/settings/subscription-rules", {
+      method: "PUT",
+      body: JSON.stringify({
+        directDomains: parseDomainLines(rulesForm.directText),
+        proxyDomains: parseDomainLines(rulesForm.proxyText),
+        blockQuic: rulesForm.blockQuic
+      })
+    });
+    subscriptionRules.directDomains = updated.directDomains ?? [];
+    subscriptionRules.proxyDomains = updated.proxyDomains ?? [];
+    subscriptionRules.blockQuic = updated.blockQuic;
+    rulesForm.directText = subscriptionRules.directDomains.join("\n");
+    rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
+    rulesForm.blockQuic = subscriptionRules.blockQuic;
+    showSubscriptionRules.value = false;
+    notice.value = tr("订阅分流规则已更新，下次拉取订阅即时生效", "Subscription routing rules updated");
+  } catch (caught) {
+    rulesError.value = apiErrorMessage(caught, tr("保存订阅规则失败", "Failed to save subscription rules"));
+  } finally {
+    rulesSaving.value = false;
+  }
+}
+
+async function loadClashPreview(profile = clashSubscriptionProfile.value) {
+  clashPreviewError.value = "";
+  clashPreviewLoading.value = true;
+  try {
+    const preview = await request<SubscriptionPreview>(
+      `/api/v1/subscription/preview?format=clash&profile=${encodeURIComponent(profile)}`
+    );
+    clashPreviewContent.value = preview.content;
+  } catch (caught) {
+    clashPreviewError.value = apiErrorMessage(caught, tr("加载 Clash 配置预览失败", "Failed to load Clash preview"));
+  } finally {
+    clashPreviewLoading.value = false;
+  }
+}
+
+async function openClashPreview() {
+  clashPreviewCopied.value = false;
+  showClashPreview.value = true;
+  await loadClashPreview(clashSubscriptionProfile.value);
+}
+
+async function switchClashPreviewProfile(profile: ClashSubscriptionProfile) {
+  clashSubscriptionProfile.value = profile;
+  await loadClashPreview(profile);
+}
+
+async function copyClashPreview() {
+  if (!clashPreviewContent.value) return;
+  await writeClipboardText(clashPreviewContent.value);
+  if (previewCopyTimer !== null) window.clearTimeout(previewCopyTimer);
+  clashPreviewCopied.value = true;
+  previewCopyTimer = window.setTimeout(() => {
+    clashPreviewCopied.value = false;
+    previewCopyTimer = null;
+  }, 1600);
 }
 
 function connectEvents() {
@@ -992,6 +1038,8 @@ async function updateNodeStartPort() {
 
 function openSystemSettings() {
   Object.assign(protocolPrerequisitesDraft, protocolPrerequisites);
+  outboundStrategyDraft.value = outboundStrategy.value;
+  trafficError.value = "";
   if (!protocolPrerequisitesDraft.cloudflareTunnelOriginPort) {
     protocolPrerequisitesDraft.cloudflareTunnelOriginPort = 2080;
   }
@@ -1174,105 +1222,16 @@ function bytes(value = 0) {
   return `${value.toFixed(index ? 1 : 0)} ${units[index]}`;
 }
 
-function speedMbps(value = 0) {
-  return value > 0 ? `${(value / 1_000_000).toFixed(1)} Mbps` : tr("未知", "Unknown");
-}
-
-function clearVPNGateInspection() {
-  residentialError.value = "";
-  vpnGateInspection.value = null;
-  vpnGateInspectionCollapsed.value = false;
-}
-
-function inspectionValue(value?: string | number) {
-  return value === undefined || value === "" ? tr("未知", "Unknown") : String(value);
-}
-
-function nativeIPLabel(lookup: VPNGateInspection["lookup"]) {
-  if (!lookup.registeredCountryCode || !lookup.countryCode) return tr("未知", "Unknown");
-  return lookup.registeredCountryCode.toUpperCase() === lookup.countryCode.toUpperCase()
-    ? tr("原生 IP", "Native IP") : tr(`广播 IP（${lookup.registeredCountryCode}）`, `Broadcast IP (${lookup.registeredCountryCode})`);
-}
-
-function ipMarkerLabel(lookup: VPNGateInspection["lookup"]) {
-  if (lookup.isPublicService) return tr("公共服务 / 任播", "Public service / anycast");
-  if (lookup.isDatacenter) return tr("机房 IP", "Datacenter IP");
-  if (lookup.isResidential) return tr("家庭住宅 IP", "Residential IP");
-  return tr("未分类", "Unclassified");
-}
-
-function operatorTypeLabel(value?: string) {
-  const labels: Record<string, [string, string]> = {
-    isp: ["ISP", "ISP"], hosting: ["托管 / 机房", "Hosting"], business: ["商业网络", "Business"],
-    mobile: ["移动网络", "Mobile"], education: ["教育网络", "Education"]
-  };
-  const label = labels[(value || "").toLowerCase()];
-  return label ? tr(label[0], label[1]) : inspectionValue(value);
-}
-
-function humanTrafficLabel(lookup: VPNGateInspection["lookup"]) {
-  if (lookup.isPublicService) return tr("服务器 / 任播 DNS", "Server / anycast DNS");
-  if (lookup.isCrawler) return tr("偏爬虫", "Crawler-heavy");
-  if (lookup.isDatacenter) return tr("机器偏多", "Machine-heavy");
-  return tr("人类偏多", "Human-heavy");
-}
-
-function detectedLabel(value: boolean) {
-  return value ? tr("已检测到", "Detected") : tr("未检测到", "Not detected");
-}
-
-function threatFlagsLabel(lookup: VPNGateInspection["lookup"]) {
-  const labels = (lookup.intelligence.threats || []).map(item => item.label).filter(Boolean);
-  if (lookup.isAbuser) labels.push(tr("历史滥用", "Historical abuse"));
-  return labels.length ? labels.join(" · ") : tr("未发现明显威胁", "No obvious threats found");
-}
-
-function abuseLevelLabel(lookup: VPNGateInspection["lookup"]) {
-  const rawScore = Number.parseFloat(lookup.intelligence.abuserScoreRaw || "");
-  if (Number.isFinite(rawScore) && rawScore <= 0.001) return tr("极度纯净", "Extremely clean");
-  const labels: Record<string, [string, string]> = {
-    safe: ["纯净", "Clean"], low: ["低风险", "Low risk"], medium: ["中风险", "Medium risk"],
-    high: ["高风险", "High risk"], critical: ["极高风险", "Critical risk"]
-  };
-  const label = labels[(lookup.intelligence.abuserLevel || "").toLowerCase()];
-  return label ? tr(label[0], label[1]) : inspectionValue(lookup.intelligence.abuserLevel);
-}
-
-function abuseLevelHasRisk(lookup: VPNGateInspection["lookup"]) {
-  const rawScore = Number.parseFloat(lookup.intelligence.abuserScoreRaw || "");
-  if (Number.isFinite(rawScore) && rawScore <= 0.001) return false;
-  const level = (lookup.intelligence.abuserLevel || "").toLowerCase();
-  return lookup.isAbuser || ["low", "medium", "high", "critical"].includes(level);
-}
-
-function httpBLLabel(value?: number) {
-  if (typeof value !== "number" || value <= 0) return tr("纯净", "Clean");
-  return `${tr("威胁值", "Threat score")} ${value} / 10`;
-}
-
-function rpkiLabel(value?: string) {
-  const labels: Record<string, [string, string]> = {
-    valid: ["Valid（有效）", "Valid"], invalid: ["Invalid（无效）", "Invalid"],
-    notfound: ["NotFound（未声明）", "NotFound"]
-  };
-  const label = labels[(value || "").toLowerCase()];
-  return label ? tr(label[0], label[1]) : inspectionValue(value);
-}
-
-function integerLabel(value?: number) {
-  return typeof value === "number" && value > 0 ? value.toLocaleString(language.value) : tr("未知", "Unknown");
-}
-
-function inspectionTime(value?: string) {
-  if (!value) return tr("未知", "Unknown");
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(language.value === "en" ? "en-US" : "zh-CN");
-}
-
 function uptime(value = 0) {
   const days = Math.floor(value / 86400);
   const hours = Math.floor((value % 86400) / 3600);
   return language.value === "en" ? `${days}d ${hours}h` : `${days}天 ${hours}小时`;
+}
+
+function outboundStrategyLabel(strategy?: string) {
+  if (strategy === "ipv4_only") return tr("仅 IPv4", "IPv4 Only");
+  if (strategy === "as_is") return tr("双栈默认", "Dual-Stack");
+  return tr("优先 IPv4", "Prefer IPv4");
 }
 
 function protocolLabel(protocol: string) {
@@ -1293,6 +1252,11 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
   return outboundForNode(node)?.status === "unhealthy";
 }
 
+function outboundGeoSubtitle(node: NodeRecord): string {
+  const outbound = outboundForNode(node);
+  if (!outbound) return "";
+  return [outbound.country, outbound.asn].filter(Boolean).join(" · ");
+}
 </script>
 
 <template>
@@ -1351,7 +1315,7 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
       <p v-if="eventsHealthKnown && !eventsConnected" class="alert warning">{{ tr("实时状态连接已中断；当前指标可能已经过期。", "The live status connection was interrupted; displayed metrics may be stale.") }}</p>
 
       <div v-if="status" id="system-status-section" class="page dashboard-section">
-        <div class="section-heading"><div><h2>{{ tr("系统状态", "System Status") }}</h2></div><p>{{ tr("系统资源、流量与服务指标每两秒自动更新。", "System resources, traffic, and services update every two seconds.") }}</p></div>
+        <div class="section-heading"><div><h2>{{ tr("系统状态", "System Status") }}</h2></div><p>{{ tr("系统资源、持久化月流量与服务指标每两秒自动更新。", "System resources, persistent monthly traffic, and services update every two seconds.") }}</p></div>
         <section class="system-status-card">
           <div class="server-status-body">
             <div class="server-identity">
@@ -1384,8 +1348,8 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
                 <div><dt>{{ tr("系统", "System") }}</dt><dd>{{ systemInfo.os || "Linux" }} · {{ systemInfo.arch || "—" }}</dd></div>
                 <div><dt>sing-box</dt><dd>{{ status.services.singBox }} · {{ status.services.singBoxVersion }}</dd></div>
                 <div><dt>{{ tr("配置版本", "Config Version") }}</dt><dd>#{{ status.services.configVersion }}</dd></div>
-                <div><dt>{{ tr("VPNGate 出口", "VPNGate Exits") }}</dt><dd>{{ status.exits.running }} / {{ status.exits.total }} {{ tr("运行", "running") }}</dd></div>
-                <div><dt>OpenVPN</dt><dd>{{ status.services.openVPN }}</dd></div>
+                <div><dt>{{ tr("出站策略", "Outbound Strategy") }}</dt><dd>{{ outboundStrategyLabel(status.services.outboundStrategy) }}</dd></div>
+                <div><dt>{{ tr("主网卡", "Primary Interface") }}</dt><dd>{{ status.network.interface || "—" }}</dd></div>
               </dl>
             </div>
 
@@ -1402,11 +1366,21 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
                 <div><span>{{ tr("磁盘", "Disk") }} <small>{{ bytes(status.disk.usedBytes) }} / {{ bytes(status.disk.totalBytes) }}</small></span><strong>{{ status.disk.percent.toFixed(1) }}%</strong></div>
                 <progress class="bar disk-bar" max="100" :value="status.disk.percent"></progress>
               </div>
+              <div class="resource-row traffic-row">
+                <div>
+                  <span>{{ tr("本月流量", "Monthly Traffic") }} <small>{{ trafficSummaryDetail }}</small></span>
+                  <div class="traffic-row-actions">
+                    <strong>{{ trafficUsageHeadline }}</strong>
+                    <button class="ghost traffic-calibrate-button" type="button" @click="openTrafficCalibration">{{ tr("校准", "Calibrate") }}</button>
+                  </div>
+                </div>
+                <progress v-if="cycleQuotaBytes > 0" class="bar traffic-bar" :class="{ warn: trafficQuotaPercent >= 80 && trafficQuotaPercent < 95, danger: trafficQuotaPercent >= 95 }" max="100" :value="Math.min(100, trafficQuotaPercent)"></progress>
+              </div>
               <div class="network-facts">
                 <div><span>↓ {{ tr("实时下载", "Download") }}</span><strong class="download-value">{{ bytes(status.network.downloadBytesPerSecond) }}/s</strong></div>
                 <div class="total-traffic">
-                  <span>{{ tr("总计流量 (入 | 出)", "Total Traffic (In | Out)") }}</span>
-                  <strong><b>{{ bytes(status.network.downloadTotalBytes) }}</b><i>|</i><b>{{ bytes(status.network.uploadTotalBytes) }}</b></strong>
+                  <span>{{ tr("本月流量 (入 | 出)", "Monthly (In | Out)") }}</span>
+                  <strong><b>{{ bytes(cycleRxBytes) }}</b><i>|</i><b>{{ bytes(cycleTxBytes) }}</b></strong>
                 </div>
                 <div><span>↑ {{ tr("实时上传", "Upload") }}</span><strong class="upload-value">{{ bytes(status.network.uploadBytesPerSecond) }}/s</strong></div>
               </div>
@@ -1438,159 +1412,69 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
       </div>
 
       <div id="outbounds-section" class="page">
-        <div class="section-heading"><div><h2>{{ tr("住宅ip代理设置", "Residential IP Proxy") }}</h2></div><p>{{ tr("选择一个现有节点作为协议模板，为住宅出口创建独立端口与临时节点链接。", "Use an existing node as a protocol template and create a dedicated port and temporary link for the residential exit.") }}</p></div>
+        <div class="section-heading">
+          <div><h2>{{ tr("静态代理出口", "Static Proxy Exits") }}</h2></div>
+          <p>{{ tr("选择一个现有节点作为协议模板，绑定独立的 SOCKS5 / HTTP 上游代理并生成专用端口与节点链接。", "Use an existing node as a protocol template and bind a dedicated SOCKS5 or HTTP upstream proxy on its own port.") }}</p>
+        </div>
         <form class="panel residential-builder" @submit.prevent="createResidentialNode">
-          <div class="residential-source-switch" :aria-label="tr('住宅代理来源', 'Residential proxy source')">
-            <button type="button" :class="{ active: residentialForm.source === 'vpngate' }" @click="residentialForm.source = 'vpngate'">VPNGate IP</button>
-            <button type="button" :class="{ active: residentialForm.source === 'manual' }" @click="residentialForm.source = 'manual'">{{ tr("手动上游代理", "Manual Upstream Proxy") }}</button>
-          </div>
-          <div class="form-grid residential-core-fields" :class="{ 'single-column': residentialForm.source === 'manual' }">
+          <div class="form-grid residential-core-fields single-column">
             <label>{{ tr("绑定当前节点", "Bind Existing Node") }}
               <DropdownField v-model="residentialForm.nodeId" :options="residentialNodeOptions" :theme="theme" :language="language" menu-id="residential-node-menu" :placeholder="tr('请选择节点', 'Select a node')" required :trigger-label="tr('节点', 'node')" />
-              <small>{{ tr("Argo 使用固定 Tunnel 入口，不能复制为独立端口的临时住宅节点。", "Argo uses a fixed Tunnel ingress and cannot be cloned as a temporary residential node on a dedicated port.") }}</small>
-            </label>
-            <label v-if="residentialForm.source === 'vpngate'">{{ tr("有效期", "Duration") }}
-              <DropdownField v-model="residentialForm.durationMinutes" :options="residentialDurationOptions" :theme="theme" :language="language" menu-id="residential-duration-menu" :trigger-label="tr('有效期', 'duration')" @change="changeResidentialDuration" />
+              <small>{{ tr("Argo 使用固定 Tunnel 入口，不能复制为独立端口的静态代理节点。", "Argo uses a fixed Tunnel ingress and cannot be cloned as a dedicated-port static proxy node.") }}</small>
             </label>
           </div>
-
-          <template v-if="residentialForm.source === 'vpngate'">
-            <div class="toolbar residential-toolbar">
-              <div class="residential-toolbar-copy">
-                <div class="residential-toolbar-title">
-                  <h3>{{ tr("选择 VPNGate IP", "Select a VPNGate IP") }}</h3>
-                  <button class="ghost compact residential-refresh-button" type="button" :disabled="vpnGateRefreshing" @click="refreshVPNGate">{{ vpnGateRefreshing ? tr("刷新中…", "Refreshing…") : tr("刷新 IP", "Refresh IPs") }}</button>
-                </div>
-                <p>{{ tr("每个不同 VPNGate IP 将运行在独立 netns 与 OpenVPN 隧道中；同一 IP 可供多个协议端口复用，最多同时创建 5 个不同 IP 的隧道。", "Each distinct VPNGate IP runs in its own netns and OpenVPN tunnel. The same IP can be shared by multiple protocol ports, with up to 5 different IP tunnels running at once.") }}</p>
-              </div>
+          <div class="toolbar residential-toolbar">
+            <div>
+              <h3>{{ tr("配置上游代理", "Configure Upstream Proxy") }}</h3>
+              <p>{{ tr("填写正在运行的 SOCKS5 或 HTTP CONNECT 上游代理（支持静态住宅或专线代理），凭据会使用实例密钥加密存储。", "Enter a running SOCKS5 or HTTP CONNECT upstream proxy (such as a static residential or dedicated proxy). Credentials are encrypted with the instance key.") }}</p>
             </div>
-            <div class="form-grid vpn-gate-selection-grid">
-              <label>{{ tr("国家 / 地区", "Country / Region") }}
-                <DropdownField v-model="residentialForm.country" :options="vpnGateRegionOptions" :theme="theme" :language="language" menu-id="vpngate-region-menu" required :trigger-label="tr('国家或地区', 'country or region')" @change="changeVPNGateCountry" />
-              </label>
-              <label>VPNGate IP
-                <DropdownField v-model="residentialForm.candidateHostName" :options="vpnGateCandidateOptions" :theme="theme" :language="language" menu-id="vpngate-ip-menu" :placeholder="vpnGateCandidates.length ? tr('请选择 IP', 'Select an IP') : tr('暂无可用 IP，请刷新', 'No available IPs; refresh first')" required trigger-label="VPNGate IP" @change="clearVPNGateInspection" />
-                <small v-if="selectedVPNGateCandidate" class="candidate-report">
-                  {{ tr("以上延迟和速度由", "The latency and speed above are provided by") }} <strong>VPNGate</strong>{{ tr(" 提供，不代表真实连接速度", " and do not represent actual connection speed") }}
-                </small>
-              </label>
-            </div>
-            <label>{{ tr("故障策略", "Failure Policy") }}
-              <DropdownField v-model="residentialForm.failurePolicy" :options="failurePolicyOptions" :theme="theme" :language="language" menu-id="vpngate-failure-policy-menu" :trigger-label="tr('故障策略', 'failure policy')" />
+          </div>
+          <div class="form-grid">
+            <label>{{ tr("代理类型", "Proxy Type") }}
+              <DropdownField :model-value="residentialForm.type" :options="proxyTypeOptions" :theme="theme" :language="language" menu-id="manual-proxy-type-menu" :trigger-label="tr('代理类型', 'proxy type')" @update:model-value="changeManualProxyType" />
             </label>
-            <div class="ip-inspection-action">
-              <button class="ghost compact ip-inspection-button" type="button" :disabled="!selectedVPNGateCandidate || vpnGateInspecting" @click="inspectVPNGateIP">
-                {{ vpnGateInspecting ? tr("检测中…", "Checking…") : tr("IP 信息检测", "IP information check") }}
-              </button>
-            </div>
-            <section v-if="activeVPNGateInspection" class="ip-inspection-card" aria-live="polite">
-              <div class="ip-inspection-heading">
-                <div class="ip-inspection-title-group">
-                  <div class="ip-inspection-title-line">
-                    <h3>{{ tr("IP 信息检测结果", "IP Information Result") }}</h3>
-                    <span class="inspection-score" :class="{ risk: abuseLevelHasRisk(activeVPNGateInspection.lookup) }">{{ tr("IP 评分", "IP score") }} {{ activeVPNGateInspection.lookup.trustScore ?? tr("未知", "Unknown") }}</span>
-                  </div>
-                  <small>{{ activeVPNGateInspection.provider }} · {{ inspectionTime(activeVPNGateInspection.checkedAt) }}</small>
-                </div>
-                <button class="ip-inspection-collapse" :class="{ collapsed: vpnGateInspectionCollapsed }" type="button" :aria-expanded="!vpnGateInspectionCollapsed" :aria-label="vpnGateInspectionCollapsed ? tr('展开 IP 信息检测结果', 'Expand IP information result') : tr('折叠 IP 信息检测结果', 'Collapse IP information result')" @click="vpnGateInspectionCollapsed = !vpnGateInspectionCollapsed">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6" /></svg>
-                </button>
-              </div>
-              <div v-show="!vpnGateInspectionCollapsed" class="ip-inspection-body">
-                <div class="ip-inspection-cards">
-                <div class="ip-inspection-section">
-                  <h4>{{ tr("使用场景 / 类型", "Usage / Type") }}</h4>
-                  <div class="ip-inspection-grid">
-                    <p><span>{{ tr("检测 IP", "Checked IP") }}</span><strong>{{ activeVPNGateInspection.lookup.ip }}</strong></p>
-                    <p><span>{{ tr("位置", "Location") }}</span><strong>{{ [activeVPNGateInspection.lookup.country, activeVPNGateInspection.lookup.region, activeVPNGateInspection.lookup.city].filter(Boolean).join(" · ") || tr("未知", "Unknown") }}</strong></p>
-                    <p><span>{{ tr("IP 原生性", "IP nativeness") }}</span><strong>{{ nativeIPLabel(activeVPNGateInspection.lookup) }}</strong></p>
-                    <p><span>{{ tr("标记", "Classification") }}</span><strong>{{ ipMarkerLabel(activeVPNGateInspection.lookup) }}</strong></p>
-                    <p><span>{{ tr("运营商类型", "Operator type") }}</span><strong>{{ operatorTypeLabel(activeVPNGateInspection.lookup.companyType) }}</strong></p>
-                    <p><span>{{ tr("人机流量", "Human / machine traffic") }}</span><strong>{{ humanTrafficLabel(activeVPNGateInspection.lookup) }}</strong></p>
-                    <p><span>{{ tr("ASN 归属", "ASN ownership") }}</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.connection.asName) }}</strong></p>
-                    <p><span>{{ tr("企业信息", "Company") }}</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.connection.companyName || activeVPNGateInspection.lookup.connection.org) }}</strong></p>
-                    <p><span>{{ tr("服务商", "Provider") }}</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.connection.isp) }}</strong></p>
-                  </div>
-                </div>
-                <div class="ip-inspection-section">
-                  <h4>{{ tr("ASN / 运营商", "ASN / Operator") }}</h4>
-                  <div class="ip-inspection-grid">
-                    <p><span>ASN</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.connection.asn) }}</strong></p>
-                    <p><span>CIDR</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.cidr) }}</strong></p>
-                    <p><span>{{ tr("ASN 自报类型", "ASN declared type") }}</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.asnKind) }}</strong></p>
-                    <p><span>{{ tr("IP 范围", "IP range") }}</span><strong>{{ activeVPNGateInspection.lookup.range.first && activeVPNGateInspection.lookup.range.last ? `${activeVPNGateInspection.lookup.range.first} – ${activeVPNGateInspection.lookup.range.last}` : tr("未知", "Unknown") }}</strong></p>
-                    <p><span>{{ tr("ASN IPv4 总量", "ASN IPv4 total") }}</span><strong>{{ integerLabel(activeVPNGateInspection.lookup.asnIpv4Count) }}</strong></p>
-                    <p><span>{{ tr("预估带宽", "Estimated bandwidth") }}</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.estimatedBandwidth) }}</strong></p>
-                    <p><span>{{ tr("ASN 注册日期", "ASN registration date") }}</span><strong>{{ inspectionValue(activeVPNGateInspection.lookup.asnAllocated) }}</strong></p>
-                  </div>
-                </div>
-                <div class="ip-inspection-section">
-                  <h4>{{ tr("IP 情报（威胁指标）", "IP Intelligence") }}</h4>
-                  <div class="ip-inspection-grid">
-                    <p><span>{{ tr("风险标记", "Risk flags") }}</span><strong>{{ threatFlagsLabel(activeVPNGateInspection.lookup) }}</strong></p>
-                    <p><span>{{ tr("滥用等级", "Abuse level") }}</span><strong>{{ abuseLevelLabel(activeVPNGateInspection.lookup) }}</strong></p>
-                    <p><span>{{ tr("HTTP 蜜罐黑名单", "HTTP honeypot blacklist") }}</span><strong>{{ httpBLLabel(activeVPNGateInspection.lookup.intelligence.httpblThreat) }}</strong></p>
-                    <p><span>{{ tr("RPKI 状态", "RPKI status") }}</span><strong>{{ rpkiLabel(activeVPNGateInspection.lookup.rpkiStatus) }}</strong></p>
-                  </div>
-                </div>
-                <div class="ip-inspection-section">
-                  <h4>{{ tr("风险深度检测", "Risk Depth Check") }}</h4>
-                  <div class="ip-inspection-grid">
-                    <p><span>VPN</span><strong>{{ detectedLabel(activeVPNGateInspection.lookup.isVpn) }}</strong></p>
-                    <p><span>{{ tr("代理（Proxy）", "Proxy") }}</span><strong>{{ detectedLabel(activeVPNGateInspection.lookup.isProxy) }}</strong></p>
-                    <p><span>Tor</span><strong>{{ detectedLabel(activeVPNGateInspection.lookup.isTor) }}</strong></p>
-                    <p><span>{{ tr("爬虫 / 机器人", "Crawler / bot") }}</span><strong>{{ detectedLabel(activeVPNGateInspection.lookup.isCrawler) }}</strong></p>
-                  </div>
-                </div>
-                </div>
-                <small class="ip-inspection-note">{{ tr("以上信息均由ip.net.coffee 提供，不保证真实性，请自行判断。", "All information above is provided by ip.net.coffee. Accuracy is not guaranteed; use your own judgment.") }}</small>
-              </div>
-            </section>
-            <p class="security-note">{{ tr("VPNGate 是志愿者提供的临时 VPN，不能保证一定属于住宅网络。隧道异常时流量会被阻断，不会回退到 VPS 原生出口。", "VPNGate is a volunteer-run temporary VPN and is not guaranteed to be residential. Traffic is blocked if the tunnel fails and never falls back to the native VPS exit.") }}</p>
-          </template>
-
-          <template v-else>
-            <div class="toolbar residential-toolbar"><div><h3>{{ tr("填写手动上游代理", "Enter a Manual Upstream Proxy") }}</h3><p>{{ tr("这里必须填写正在运行的 SOCKS5 或 HTTP CONNECT 代理服务，而不是普通住宅 IP。该模式不创建 OpenVPN 隧道，凭据会使用实例密钥加密。", "Enter a running SOCKS5 or HTTP CONNECT proxy service, not an ordinary residential IP. This mode does not create an OpenVPN tunnel. Credentials are encrypted with the instance key.") }}</p></div></div>
-            <div class="form-grid">
-              <label>{{ tr("代理类型", "Proxy Type") }}
-                <DropdownField :model-value="residentialForm.type" :options="proxyTypeOptions" :theme="theme" :language="language" menu-id="manual-proxy-type-menu" :trigger-label="tr('代理类型', 'proxy type')" @update:model-value="changeManualProxyType" />
-              </label>
-              <label>{{ tr("代理 IP / 域名", "Proxy IP / Domain") }}<input v-model.trim="residentialForm.server" placeholder="198.51.100.10" required @blur="normalizeManualProxyEndpoint"></label>
-              <label>{{ tr("代理端口", "Proxy Port") }}<input v-model.number="residentialForm.port" type="number" min="1" max="65535" required></label>
-              <label>{{ tr("用户名", "Username") }}<input v-model="residentialForm.username" autocomplete="off" :placeholder="tr('可选', 'Optional')"></label>
-              <label>{{ tr("密码", "Password") }}<input v-model="residentialForm.password" type="password" autocomplete="new-password" :placeholder="tr('可选', 'Optional')"></label>
-            </div>
-            <p class="security-note">{{ tr("创建前会通过该上游代理访问互联网并核验真实出口 IP；检测失败通常表示代理端口未开放、凭据错误或该地址并非代理服务器。该代理永久绑定新建节点，且绝不回退到 VPS 原生出口。", "Before creation, J-UI reaches the internet through this upstream and verifies its real exit IP. A failed check usually means the proxy port is closed, credentials are wrong, or the address is not a proxy server. The proxy is permanently bound and never falls back to the VPS exit.") }}</p>
-          </template>
+            <label>{{ tr("代理 IP / 域名", "Proxy IP / Domain") }}<input v-model.trim="residentialForm.server" placeholder="198.51.100.10" required @blur="normalizeManualProxyEndpoint"></label>
+            <label>{{ tr("代理端口", "Proxy Port") }}<input v-model.number="residentialForm.port" type="number" min="1" max="65535" required></label>
+            <label>{{ tr("用户名", "Username") }}<input v-model="residentialForm.username" autocomplete="off" :placeholder="tr('可选', 'Optional')"></label>
+            <label>{{ tr("密码", "Password") }}<input v-model="residentialForm.password" type="password" autocomplete="new-password" :placeholder="tr('可选', 'Optional')"></label>
+          </div>
+          <p class="security-note">{{ tr("创建前会通过该上游代理核验真实出口 IP；检测失败通常表示端口未开放或凭据错误。该代理永久绑定新建节点，故障时阻断流量，绝不回退到 VPS 原生出口。", "Before creation, J-UI verifies the real exit IP through this upstream. It is permanently bound to the new node and fails closed without falling back to the VPS native exit.") }}</p>
 
           <div class="residential-submit-row">
             <button class="primary compact residential-submit" type="submit" :disabled="residentialCreating || !residentialEligibleNodes.length">
               {{ residentialCreating
-                ? residentialForm.source === "vpngate"
-                  ? tr("正在创建独占隧道与节点…", "Creating isolated tunnel and node…")
-                  : tr("正在验证上游代理并创建节点…", "Verifying upstream proxy and creating node…")
-                : tr("创建订阅节点", "Create Subscription Node") }}
+                ? tr("正在验证上游代理并创建节点…", "Verifying upstream proxy and creating node…")
+                : tr("创建静态代理节点", "Create Static Proxy Node") }}
             </button>
-            <p v-if="residentialJob && residentialCreating" class="residential-job-progress" role="status">
-              {{ residentialJob.message || tr("正在处理…", "Working…") }}
-            </p>
             <p v-if="residentialError" class="residential-form-error" role="alert">{{ residentialError }}</p>
           </div>
         </form>
 
         <section class="panel table-panel temporary-nodes-panel">
-          <div class="temporary-list-heading"><div><h3>{{ tr("新建节点展示", "Residential Nodes") }}</h3></div><span>{{ temporaryNodes.length }} {{ tr("个", "") }}</span></div>
-          <div v-if="!temporaryNodes.length" class="empty"><strong>{{ tr("还没有住宅节点", "No residential nodes") }}</strong><p>{{ tr("选择来源和绑定节点后，系统会自动分配新端口并生成单节点链接。", "Choose a source and node; the system will allocate a new port and generate a single-node link.") }}</p></div>
+          <div class="temporary-list-heading"><div><h3>{{ tr("已绑定静态代理节点", "Static Proxy Nodes") }}</h3></div><span>{{ temporaryNodes.length }} {{ tr("个", "") }}</span></div>
+          <div v-if="!temporaryNodes.length" class="empty"><strong>{{ tr("还没有静态代理节点", "No static proxy nodes") }}</strong><p>{{ tr("选择绑定节点并填写上游代理后，系统会自动分配独立端口并生成单节点链接。", "Choose a template node and upstream proxy to allocate a dedicated port and single-node link.") }}</p></div>
           <div v-for="node in temporaryNodes" :key="node.id" class="temporary-node-row">
             <div class="temporary-node-main">
               <div class="temporary-node-title-line">
                 <strong>{{ node.name }}</strong>
-                <small>{{ temporarySource(node) === "vpngate" ? `VPNGate ${temporaryCountry(node)}` : tr("手动代理", "Manual proxy") }}</small>
+                <small>{{ protocolLabel(node.protocol) }} · :{{ node.port }} · {{ outboundForNode(node) ? `${outboundForNode(node)!.type.toUpperCase()} ${outboundForNode(node)!.server}:${outboundForNode(node)!.port}` : tr("静态代理", "Static proxy") }}</small>
               </div>
             </div>
-            <div class="temporary-proxy-ip" :class="{ faulted: residentialNodeFaulted(node) }"><span>{{ tr("代理 IP 地址", "Proxy IP") }}</span><strong>{{ outboundForNode(node)?.observedIp || "—" }}</strong><small v-if="residentialNodeFaulted(node)">{{ outboundForNode(node)?.lastError }}</small></div>
-            <div class="temporary-countdown" :class="{ faulted: residentialNodeFaulted(node) }"><span>{{ temporaryDurationLabel(node) }}</span><strong>{{ residentialNodeFaulted(node) ? tr("故障", "Faulted") : temporaryCountdown(node) }}</strong></div>
-            <div class="row-actions"><button class="ghost" type="button" @click="copyTemporaryNode(node)">{{ tr("复制", "Copy") }}</button><button class="danger-link" type="button" @click="deleteTemporaryNode(node)">{{ tr("删除", "Delete") }}</button></div>
+            <div class="temporary-proxy-ip" :class="{ faulted: residentialNodeFaulted(node) }">
+              <span>{{ tr("出口 IP", "Exit IP") }}</span>
+              <strong>{{ outboundForNode(node)?.observedIp || "—" }}</strong>
+              <small v-if="residentialNodeFaulted(node)">{{ outboundForNode(node)?.lastError }}</small>
+              <small v-else-if="outboundGeoSubtitle(node)" class="exit-geo">{{ outboundGeoSubtitle(node) }}</small>
+            </div>
+            <div class="temporary-countdown" :class="{ faulted: residentialNodeFaulted(node) }">
+              <span>{{ tr("出口状态", "Exit Status") }}</span>
+              <strong>{{ residentialNodeFaulted(node) ? tr("故障", "Faulted") : tr("正常", "Healthy") }}</strong>
+            </div>
+            <div class="row-actions">
+              <button v-if="node.outboundId" class="ghost" type="button" :disabled="checkingOutboundId === node.outboundId" @click="checkOutbound(node.outboundId)">{{ checkingOutboundId === node.outboundId ? tr("检测中…", "Checking…") : tr("检测", "Check") }}</button>
+              <button class="ghost" type="button" @click="copyTemporaryNode(node)">{{ tr("复制", "Copy") }}</button>
+              <button class="danger-link" type="button" @click="deleteTemporaryNode(node)">{{ tr("删除", "Delete") }}</button>
+            </div>
           </div>
         </section>
       </div>
@@ -1620,7 +1504,92 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
           <div class="copy-field"><code>{{ subscriptionURL(profile.format) }}</code><button type="button" :class="{ copied: copiedSubscriptionFormat === profile.format }" aria-live="polite" @click="copySubscription(profile.format)">{{ copiedSubscriptionFormat === profile.format ? tr("已复制 ✓", "Copied ✓") : tr("复制", "Copy") }}</button></div>
         </article>
       </div>
-      <button class="danger-link subscription-reset-button" type="button" @click="resetToken">{{ tr("重置订阅 Token", "Reset Subscription Token") }}</button>
+      <div class="subscription-modal-footer">
+        <div class="subscription-utility-actions">
+          <button class="ghost" type="button" @click="openSubscriptionRules">{{ tr("自定义分流规则", "Custom Routing Rules") }}</button>
+          <button class="ghost" type="button" @click="openClashPreview">{{ tr("预览 Clash 配置", "Preview Clash YAML") }}</button>
+        </div>
+        <button class="danger-link subscription-reset-button" type="button" @click="resetToken">{{ tr("重置订阅 Token", "Reset Subscription Token") }}</button>
+      </div>
+    </section>
+  </div>
+
+  <div v-if="showSubscriptionRules" class="modal-backdrop rules-backdrop" @click.self="showSubscriptionRules = false">
+    <section class="modal rules-modal" role="dialog" aria-modal="true" aria-labelledby="subscription-rules-title">
+      <div class="modal-head">
+        <div><h2 id="subscription-rules-title">{{ tr("自定义 Clash 分流规则", "Custom Clash Routing Rules") }}</h2></div>
+        <button class="header-button" type="button" @click="showSubscriptionRules = false">{{ tr("关闭", "Close") }}</button>
+      </div>
+      <p>{{ tr("在此添加的域名会优先注入 Clash 智能分流规则，并自动同步至 Fake-IP 过滤与 DNS 策略。", "Domains added here take priority in Clash split routing and automatically sync to fake-ip-filter and nameserver-policy.") }}</p>
+      <p v-if="rulesError" class="alert error">{{ rulesError }}</p>
+      <form @submit.prevent="saveSubscriptionRules">
+        <label>{{ tr("强制直连域名（每行一个，如 example.cn）", "Force Direct Domains (one per line)") }}
+          <textarea v-model="rulesForm.directText" rows="5" placeholder="example.cn&#10;internal.company.com"></textarea>
+        </label>
+        <label>{{ tr("强制代理域名（每行一个，如 claude.ai）", "Force Proxy Domains (one per line)") }}
+          <textarea v-model="rulesForm.proxyText" rows="5" placeholder="claude.ai&#10;openai.com"></textarea>
+        </label>
+        <label class="toggle-row">
+          <input v-model="rulesForm.blockQuic" type="checkbox">
+          <span>
+            <strong>{{ tr("拦截代理通道 QUIC (UDP 443)", "Block QUIC (UDP 443) on proxy path") }}</strong>
+            <small>{{ tr("推荐开启：避免浏览器 QUIC 流量在部分网络下卡顿或绕过 TCP 分流，自动回退 HTTPS/TCP。", "Recommended: avoids QUIC stalls and falls back cleanly to TCP/HTTPS.") }}</small>
+          </span>
+        </label>
+        <div class="modal-footer-actions">
+          <button class="primary compact" type="submit" :disabled="rulesSaving">{{ rulesSaving ? tr("保存中…", "Saving…") : tr("保存规则", "Save Rules") }}</button>
+          <button class="header-button" type="button" @click="showSubscriptionRules = false">{{ tr("取消", "Cancel") }}</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <div v-if="showClashPreview" class="modal-backdrop preview-backdrop" @click.self="showClashPreview = false">
+    <section class="modal preview-modal" role="dialog" aria-modal="true" aria-labelledby="clash-preview-title">
+      <div class="modal-head">
+        <div><h2 id="clash-preview-title">{{ tr("Clash 订阅预览", "Clash Subscription Preview") }}</h2></div>
+        <div class="modal-head-actions">
+          <button class="ghost" type="button" :disabled="!clashPreviewContent" @click="copyClashPreview">{{ clashPreviewCopied ? tr("已复制 ✓", "Copied ✓") : tr("复制 YAML", "Copy YAML") }}</button>
+          <button class="header-button" type="button" @click="showClashPreview = false">{{ tr("关闭", "Close") }}</button>
+        </div>
+      </div>
+      <div class="clash-profile-tabs preview-profile-tabs">
+        <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="switchClashPreviewProfile('split')">{{ tr("智能分流防泄露", "Anti-leak Split") }}</button>
+        <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="switchClashPreviewProfile('global')">{{ tr("全局极简", "Minimal Global") }}</button>
+      </div>
+      <p v-if="clashPreviewError" class="alert error">{{ clashPreviewError }}</p>
+      <pre class="logs preview-yaml">{{ clashPreviewLoading ? tr("正在生成预览…", "Loading preview…") : (clashPreviewContent || tr("暂无可预览节点", "No exportable nodes")) }}</pre>
+    </section>
+  </div>
+
+  <div v-if="showTrafficModal" class="modal-backdrop traffic-backdrop" @click.self="showTrafficModal = false">
+    <section class="modal traffic-modal" role="dialog" aria-modal="true" aria-labelledby="traffic-modal-title">
+      <div class="modal-head">
+        <div><h2 id="traffic-modal-title">{{ tr("月流量统计与校准", "Monthly Traffic & Calibration") }}</h2></div>
+        <button class="header-button" type="button" @click="showTrafficModal = false">{{ tr("关闭", "Close") }}</button>
+      </div>
+      <p>{{ tr("J-UI 每分钟持久化记录主网卡增量，重启 VPS 不会清零。你也可以填入服务商后台当前已用流量（GB）一次性校准本周期基线。", "J-UI persists primary interface deltas every minute so reboots never reset counters. Enter your provider's current cycle usage (GB) to calibrate this cycle.") }}</p>
+      <p v-if="trafficError" class="alert error">{{ trafficError }}</p>
+      <form @submit.prevent="saveTrafficSettings">
+        <div class="form-grid">
+          <label>{{ tr("账单重置日 (1-28)", "Billing Reset Day (1-28)") }}
+            <input v-model.number="trafficForm.resetDay" type="number" min="1" max="28" required>
+          </label>
+          <label>{{ tr("月流量配额 (GB，0 为不限)", "Monthly Quota (GB, 0 = unlimited)") }}
+            <input v-model.number="trafficForm.quotaGB" type="number" min="0" step="0.1" required>
+          </label>
+        </div>
+        <label>{{ tr("计费方式", "Billing Mode") }}
+          <DropdownField v-model="trafficForm.billingMode" :options="trafficBillingModeOptions" :theme="theme" :language="language" menu-id="traffic-modal-billing-menu" :trigger-label="tr('计费方式', 'billing mode')" />
+        </label>
+        <label>{{ tr("校准当前周期已用 (GB，可选)", "Calibrate Current Used (GB, optional)") }}
+          <input v-model.trim="trafficForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空则保持当前累计值', 'Leave empty to keep current total')">
+        </label>
+        <div class="modal-footer-actions">
+          <button class="primary compact" type="submit" :disabled="trafficSaving">{{ trafficSaving ? tr("保存中…", "Saving…") : tr("保存流量设置", "Save Traffic Settings") }}</button>
+          <button class="header-button" type="button" @click="showTrafficModal = false">{{ tr("取消", "Cancel") }}</button>
+        </div>
+      </form>
     </section>
   </div>
 
@@ -1697,9 +1666,31 @@ function residentialNodeFaulted(node: NodeRecord): boolean {
             </div>
             <button class="primary compact" type="submit">{{ tr("保存并重新匹配节点", "Save and Remap Nodes") }}</button>
           </form>
+          <form class="settings-subsection" @submit.prevent="saveTrafficSettings">
+            <h4>{{ tr("月流量统计与校准", "Monthly Traffic & Calibration") }}</h4>
+            <p>{{ tr("按主公网网卡持久化累计月度流量，重启不丢数据；可填入服务商后台数值同步校准。", "Persists monthly traffic on the primary public interface across reboots, with optional provider calibration.") }}</p>
+            <p v-if="trafficError" class="alert error">{{ trafficError }}</p>
+            <div class="form-grid">
+              <label>{{ tr("重置日 (1-28)", "Reset Day (1-28)") }}<input v-model.number="trafficForm.resetDay" type="number" min="1" max="28" required></label>
+              <label>{{ tr("月配额 (GB)", "Monthly Quota (GB)") }}<input v-model.number="trafficForm.quotaGB" type="number" min="0" step="0.1" required></label>
+            </div>
+            <label>{{ tr("计费方式", "Billing Mode") }}
+              <DropdownField v-model="trafficForm.billingMode" :options="trafficBillingModeOptions" :theme="theme" :language="language" menu-id="settings-traffic-billing-menu" :trigger-label="tr('计费方式', 'billing mode')" />
+            </label>
+            <label>{{ tr("校准当前已用 (GB，可选)", "Calibrate Used (GB, optional)") }}<input v-model.trim="trafficForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空则不改动当前累计值', 'Leave empty to keep current value')"></label>
+            <button class="primary compact" type="submit" :disabled="trafficSaving">{{ trafficSaving ? tr("保存中…", "Saving…") : tr("保存流量设置", "Save Traffic Settings") }}</button>
+          </form>
         </section>
         <section class="panel settings-group security-settings-group">
           <h3>{{ tr("协议与安全", "Protocols & Security") }}</h3>
+          <form class="settings-subsection" @submit.prevent="updateOutboundStrategy">
+            <h4>{{ tr("原生出站 IP 策略", "Native Outbound IP Strategy") }}</h4>
+            <p>{{ tr("控制 VPS 原生出站的域名解析策略。推荐使用「优先 IPv4」避免双栈 IPv6 漂移导致平台风控，修改后将自动校验并热重载 sing-box。", "Controls domain resolution for the native VPS outbound. Prefer IPv4 avoids dual-stack IPv6 drift and reloads sing-box atomically.") }}</p>
+            <label>{{ tr("解析策略", "Resolution Strategy") }}
+              <DropdownField v-model="outboundStrategyDraft" :options="outboundStrategyOptions" :theme="theme" :language="language" menu-id="outbound-strategy-menu" :trigger-label="tr('出站策略', 'outbound strategy')" />
+            </label>
+            <button class="primary compact" type="submit">{{ tr("应用出站策略", "Apply Outbound Strategy") }}</button>
+          </form>
           <div class="settings-subsection protocol-prerequisites">
             <h4>{{ tr("协议前置配置", "Protocol Prerequisites") }}</h4>
             <p v-if="systemInfo.mockMode" class="inline-notice">{{ tr("当前为测试模式，所有协议均已解锁：填写假域名后执行模拟检测，不会修改 DNS、申请真实证书或启动 cloudflared。", "Test mode unlocks all protocols. Demo-domain checks are simulated and do not change DNS, issue certificates, or start cloudflared.") }}</p>

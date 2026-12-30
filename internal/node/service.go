@@ -915,8 +915,8 @@ func (s *Service) CloneTemporary(
 		return model.Node{}, err
 	}
 	source = strings.TrimSpace(source)
-	if source != "vpngate" && source != "manual" {
-		return model.Node{}, validationError(errors.New("temporary source must be vpngate or manual"))
+	if source != "manual" {
+		return model.Node{}, validationError(errors.New("temporary source must be manual"))
 	}
 	if expiresAt != nil && !expiresAt.After(time.Now().UTC()) {
 		return model.Node{}, validationError(errors.New("temporary node expiry must be in the future"))
@@ -944,23 +944,37 @@ func (s *Service) CloneTemporary(
 	})
 }
 
+const OutboundStrategySettingKey = "native_outbound_strategy"
+
+func (s *Service) OutboundStrategy(ctx context.Context) string {
+	raw, err := s.store.Setting(ctx, OutboundStrategySettingKey)
+	if err == nil && model.ValidOutboundStrategy(raw) {
+		return raw
+	}
+	return model.OutboundStrategyPreferIPv4
+}
+
+func (s *Service) SetOutboundStrategy(ctx context.Context, strategy string) (string, error) {
+	strategy = strings.TrimSpace(strategy)
+	if !model.ValidOutboundStrategy(strategy) {
+		return "", validationError(errors.New("outbound strategy must be as_is, prefer_ipv4, or ipv4_only"))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.OutboundStrategy(ctx)
+	if err := s.store.SetSetting(ctx, OutboundStrategySettingKey, strategy); err != nil {
+		return "", err
+	}
+	if err := s.reconcile(ctx); err != nil {
+		_ = s.store.SetSetting(context.WithoutCancel(ctx), OutboundStrategySettingKey, previous)
+		return "", err
+	}
+	_ = s.store.RecordEvent(ctx, "info", "outbound_strategy_updated",
+		fmt.Sprintf("原生出站 IP 策略已更新为 %s", strategy))
+	return strategy, nil
+}
+
 func (s *Service) ExpireTemporary(ctx context.Context) error {
-	nodes, err := s.store.ListNodes(ctx)
-	if err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	for _, current := range nodes {
-		expiresAt, temporary := TemporaryExpiry(current)
-		if !temporary || TemporarySource(current) != "vpngate" || expiresAt.After(now) {
-			continue
-		}
-		if err := s.Delete(ctx, current.ID); err != nil {
-			return err
-		}
-		_ = s.store.RecordEvent(ctx, "info", "temporary_node_expired",
-			fmt.Sprintf("VPNGate 住宅节点 %s 已到期并自动删除，监听端口已关闭", current.Name))
-	}
 	return nil
 }
 
@@ -1267,7 +1281,10 @@ func (s *Service) reconcile(ctx context.Context) error {
 			return fmt.Errorf("legacy AI inbound %d is no longer available; save landing settings to enable all regular inbounds", landing.InboundID)
 		}
 	}
-	config, err := singbox.GenerateWithAIRouting(items, outbounds, ai)
+	strategy := s.OutboundStrategy(ctx)
+	config, err := singbox.GenerateWithOptions(items, outbounds, ai, singbox.Options{
+		NativeStrategy: strategy,
+	})
 	if err != nil {
 		_ = s.store.RecordEvent(ctx, "error", "config_generation_failed", "节点配置生成失败，现有配置保持不变")
 		return err

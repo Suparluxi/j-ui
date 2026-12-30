@@ -27,23 +27,19 @@ import (
 	"github.com/Suparluxi/j-ui/internal/firewall"
 	"github.com/Suparluxi/j-ui/internal/model"
 	"github.com/Suparluxi/j-ui/internal/monitor"
-	"github.com/Suparluxi/j-ui/internal/netns"
 	nodeservice "github.com/Suparluxi/j-ui/internal/node"
 	"github.com/Suparluxi/j-ui/internal/secure"
 	"github.com/Suparluxi/j-ui/internal/subscription"
-	"github.com/Suparluxi/j-ui/internal/vpngate"
 	"gopkg.in/yaml.v3"
 )
 
 type Application struct {
-	Config        config.Config
-	Dependencies  api.Dependencies
-	Store         *database.Store
-	Nodes         *nodeservice.Service
-	VPNGate       *vpngate.Service
-	Credentials   *Credentials
-	temporaryStop chan struct{}
-	temporaryDone chan struct{}
+	Config       config.Config
+	Dependencies api.Dependencies
+	Store        *database.Store
+	Nodes        *nodeservice.Service
+	Monitor      *monitor.Service
+	Credentials  *Credentials
 }
 
 type Credentials struct {
@@ -145,24 +141,10 @@ func open(ctx context.Context, cfg config.Config, allowBootstrap bool) (*Applica
 			},
 		))
 	}
-	var vpnOrchestrator netns.Orchestrator
-	if cfg.MockEngine {
-		vpnOrchestrator = netns.Mock{}
-	} else {
-		manager, err := netns.New(cfg.DataDir)
-		if err != nil {
-			store.Close()
-			return nil, err
-		}
-		vpnOrchestrator = manager
-	}
-	vpnGateService := vpngate.NewService(
-		store, vpnOrchestrator, vpngate.NewFetcher(), cfg.VPNGateMaxExits,
-	)
-	vpnGateService.Start()
 	authService := auth.NewService(store, cfg.SessionTTL)
 	subscriptionService := subscription.NewService(store, sealer)
 	monitorService := monitor.NewService(store, proxyEngine)
+	monitorService.Start()
 	createBackup := func(ctx context.Context, destination string) error {
 		if err := store.IntegrityCheck(ctx); err != nil {
 			return err
@@ -259,24 +241,19 @@ func open(ctx context.Context, cfg config.Config, allowBootstrap bool) (*Applica
 		Config:      cfg,
 		Store:       store,
 		Nodes:       nodeService,
-		VPNGate:     vpnGateService,
+		Monitor:     monitorService,
 		Credentials: credentials,
 		Dependencies: api.Dependencies{
 			Store: store, Auth: authService, Nodes: nodeService,
-			VPNGate:       vpnGateService,
 			Subscriptions: subscriptionService, Monitor: monitorService,
 			MockMode:               cfg.MockEngine,
-			LiveMockIPInspection:   cfg.MockEngine && os.Getenv("JUI_MOCK_LIVE_IP_INSPECTION") == "1",
 			VerifyHTTPSIngress:     verifyHTTPSIngress,
 			VerifyCloudflareTunnel: verifyCloudflareTunnel,
 			Backup:                 createBackup,
 			Restart:                systemAction("--no-block", "restart", "j-ui"),
 			Update:                 systemAction("--no-block", "start", "j-ui-update.service"),
 		},
-		temporaryStop: make(chan struct{}),
-		temporaryDone: make(chan struct{}),
 	}
-	app.startTemporaryWatcher()
 	return app, nil
 }
 
@@ -425,13 +402,9 @@ func cloudflaredOriginPort(service string) (int, bool) {
 }
 
 func (a *Application) Close() error {
-	select {
-	case <-a.temporaryStop:
-	default:
-		close(a.temporaryStop)
+	if a.Monitor != nil {
+		a.Monitor.Close()
 	}
-	<-a.temporaryDone
-	a.VPNGate.Close()
 	return a.Store.Close()
 }
 
@@ -441,40 +414,12 @@ func (a *Application) Reconcile(ctx context.Context) error {
 			"J-UI 启动时未能迁移 VLESS-WS 专用端口")
 		return err
 	}
-	if err := a.Nodes.ExpireTemporary(ctx); err != nil {
-		_ = a.Store.RecordEvent(ctx, "error", "temporary_node_reconcile_failed",
-			"J-UI 启动时未能停用已过期的临时住宅节点")
-		return err
-	}
-	if err := a.VPNGate.Reconcile(ctx); err != nil {
-		_ = a.Store.RecordEvent(ctx, "error", "vpngate_reconcile_failed",
-			"J-UI 启动时未能恢复临时出口，相关节点保持阻断")
-		return err
-	}
 	if err := a.Nodes.Reconcile(ctx); err != nil {
 		_ = a.Store.RecordEvent(ctx, "error", "startup_reconcile_failed",
 			"J-UI 启动时未能恢复节点配置，服务将退出并等待人工检查")
 		return err
 	}
 	return nil
-}
-
-func (a *Application) startTemporaryWatcher() {
-	go func() {
-		defer close(a.temporaryDone)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-a.temporaryStop:
-				return
-			case <-ticker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				_ = a.Nodes.ExpireTemporary(ctx)
-				cancel()
-			}
-		}
-	}()
 }
 
 func bootstrap(ctx context.Context, store *database.Store, sealer *secure.Sealer, nodeStartPort int) (*Credentials, error) {

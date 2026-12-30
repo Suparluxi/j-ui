@@ -3,6 +3,7 @@ package monitor
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -19,6 +20,12 @@ import (
 	"github.com/Suparluxi/j-ui/internal/model"
 )
 
+const (
+	TrafficSettingsKey         = "traffic_settings"
+	OutboundStrategySettingKey = "native_outbound_strategy"
+	trafficSampleInterval      = 60 * time.Second
+)
+
 type Snapshot struct {
 	Timestamp time.Time           `json:"timestamp"`
 	CPU       float64             `json:"cpuPercent"`
@@ -29,7 +36,6 @@ type Snapshot struct {
 	Load      []float64           `json:"load"`
 	Services  Services            `json:"services"`
 	Nodes     NodeSummary         `json:"nodes"`
-	Exits     ExitSummary         `json:"exits"`
 	Events    []model.SystemEvent `json:"events"`
 }
 
@@ -46,29 +52,34 @@ type Disk struct {
 }
 
 type Network struct {
-	UploadRate    uint64 `json:"uploadBytesPerSecond"`
-	DownloadRate  uint64 `json:"downloadBytesPerSecond"`
-	UploadTotal   uint64 `json:"uploadTotalBytes"`
-	DownloadTotal uint64 `json:"downloadTotalBytes"`
+	Interface        string `json:"interface,omitempty"`
+	UploadRate       uint64 `json:"uploadBytesPerSecond"`
+	DownloadRate     uint64 `json:"downloadBytesPerSecond"`
+	UploadTotal      uint64 `json:"uploadTotalBytes"`
+	DownloadTotal    uint64 `json:"downloadTotalBytes"`
+	CycleUsedBytes   uint64 `json:"cycleUsedBytes"`
+	CycleRxBytes     uint64 `json:"cycleRxBytes"`
+	CycleTxBytes     uint64 `json:"cycleTxBytes"`
+	CycleQuotaBytes  uint64 `json:"cycleQuotaBytes"`
+	BillingMode      string `json:"billingMode"`
+	ResetDay         int    `json:"resetDay"`
+	CycleStart       string `json:"cycleStart"`
+	CalibrationBytes uint64 `json:"calibrationBytes"`
+	AllTimeRxBytes   uint64 `json:"allTimeRxBytes"`
+	AllTimeTxBytes   uint64 `json:"allTimeTxBytes"`
 }
 
 type Services struct {
-	JUI           string `json:"jui"`
-	SingBox       string `json:"singBox"`
-	OpenVPN       string `json:"openVPN"`
-	Version       string `json:"singBoxVersion"`
-	ConfigVersion int64  `json:"configVersion"`
+	JUI              string `json:"jui"`
+	SingBox          string `json:"singBox"`
+	Version          string `json:"singBoxVersion"`
+	ConfigVersion    int64  `json:"configVersion"`
+	OutboundStrategy string `json:"outboundStrategy"`
 }
 
 type NodeSummary struct {
 	Total   int `json:"total"`
 	Enabled int `json:"enabled"`
-	Faulted int `json:"faulted"`
-}
-
-type ExitSummary struct {
-	Total   int `json:"total"`
-	Running int `json:"running"`
 	Faulted int `json:"faulted"`
 }
 
@@ -85,18 +96,36 @@ type Info struct {
 	MockMode       bool   `json:"mockMode"`
 }
 
+type trafficSettingsDoc struct {
+	ResetDay         int    `json:"resetDay"`
+	BillingMode      string `json:"billingMode"`
+	QuotaBytes       uint64 `json:"quotaBytes"`
+	CalibrationBytes uint64 `json:"calibrationBytes"`
+	CalibrationCycle string `json:"calibrationCycle,omitempty"`
+}
+
 type Service struct {
-	store       *database.Store
-	engine      engine.Engine
-	mu          sync.Mutex
-	lastAt      time.Time
-	lastCPU     cpuTimes
-	lastRX      uint64
-	lastTX      uint64
-	versionOnce sync.Once
-	version     string
-	cachedAt    time.Time
-	cached      Snapshot
+	store          *database.Store
+	engine         engine.Engine
+	mu             sync.Mutex
+	lastAt         time.Time
+	lastCPU        cpuTimes
+	lastRX         uint64
+	lastTX         uint64
+	lastSavedAt    time.Time
+	trafficLoaded  bool
+	trafficState   database.TrafficState
+	versionOnce    sync.Once
+	version        string
+	cachedAt       time.Time
+	cached         Snapshot
+	nowFunc        func() time.Time
+	readNetFunc    func() (string, uint64, uint64, error)
+	stopOnce       sync.Once
+	startOnce      sync.Once
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	samplerRunning bool
 }
 
 type cpuTimes struct {
@@ -105,14 +134,174 @@ type cpuTimes struct {
 }
 
 func NewService(store *database.Store, proxyEngine engine.Engine) *Service {
-	return &Service{store: store, engine: proxyEngine}
+	return &Service{
+		store:       store,
+		engine:      proxyEngine,
+		nowFunc:     time.Now,
+		readNetFunc: readPrimaryNetwork,
+		stopCh:      make(chan struct{}),
+		doneCh:      make(chan struct{}),
+	}
+}
+
+func (s *Service) Start() {
+	s.startOnce.Do(func() {
+		s.mu.Lock()
+		s.samplerRunning = true
+		s.mu.Unlock()
+		go func() {
+			defer close(s.doneCh)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = s.SampleTraffic(ctx)
+			cancel()
+
+			ticker := time.NewTicker(trafficSampleInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-s.stopCh:
+					flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = s.SampleTraffic(flushCtx)
+					flushCancel()
+					return
+				case <-ticker.C:
+					sampleCtx, sampleCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = s.SampleTraffic(sampleCtx)
+					sampleCancel()
+				}
+			}
+		}()
+	})
+}
+
+func (s *Service) Close() {
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		running := s.samplerRunning
+		s.mu.Unlock()
+		close(s.stopCh)
+		if running {
+			<-s.doneCh
+		}
+	})
+}
+
+func (s *Service) SampleTraffic(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iface, rx, tx, err := s.readNetFunc()
+	if err != nil {
+		return err
+	}
+	now := s.nowFunc()
+	_, _, err = s.syncTrafficLocked(ctx, now, iface, rx, tx, true)
+	return err
+}
+
+func (s *Service) TrafficSettings(ctx context.Context) (model.TrafficSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFunc()
+	doc, err := s.loadTrafficSettingsLocked(ctx)
+	if err != nil {
+		return model.TrafficSettings{}, err
+	}
+	cycleKey := billingCycleKey(now, doc.ResetDay)
+	calibration := doc.CalibrationBytes
+	if doc.CalibrationCycle != "" && doc.CalibrationCycle != cycleKey {
+		calibration = 0
+	}
+	return model.TrafficSettings{
+		ResetDay:         doc.ResetDay,
+		BillingMode:      doc.BillingMode,
+		QuotaBytes:       doc.QuotaBytes,
+		CalibrationBytes: calibration,
+	}, nil
+}
+
+func (s *Service) UpdateTrafficSettings(ctx context.Context, input model.TrafficSettings, calibratedUsed *uint64) (model.TrafficSettings, error) {
+	if input.ResetDay < 1 || input.ResetDay > 28 {
+		return model.TrafficSettings{}, errors.New("resetDay must be between 1 and 28")
+	}
+	if !model.ValidTrafficBillingMode(input.BillingMode) {
+		return model.TrafficSettings{}, errors.New("billingMode must be bidirectional, upload_only, or max")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.nowFunc()
+	existing, err := s.loadTrafficSettingsLocked(ctx)
+	if err != nil {
+		return model.TrafficSettings{}, err
+	}
+	cycleKey := billingCycleKey(now, input.ResetDay)
+	doc := trafficSettingsDoc{
+		ResetDay:         input.ResetDay,
+		BillingMode:      input.BillingMode,
+		QuotaBytes:       input.QuotaBytes,
+		CalibrationBytes: existing.CalibrationBytes,
+		CalibrationCycle: existing.CalibrationCycle,
+	}
+	if doc.CalibrationCycle != "" && doc.CalibrationCycle != cycleKey {
+		doc.CalibrationBytes = 0
+		doc.CalibrationCycle = cycleKey
+	}
+
+	iface, rx, tx, netErr := s.readNetFunc()
+	if netErr == nil {
+		if _, _, err := s.syncTrafficLocked(ctx, now, iface, rx, tx, false); err != nil {
+			return model.TrafficSettings{}, err
+		}
+	}
+
+	if calibratedUsed != nil {
+		doc.CalibrationBytes = *calibratedUsed
+		doc.CalibrationCycle = cycleKey
+		s.trafficState.CycleKey = cycleKey
+		s.trafficState.CycleRX = 0
+		s.trafficState.CycleTX = 0
+		if netErr == nil {
+			s.trafficState.Interface = iface
+			s.trafficState.LastRX = rx
+			s.trafficState.LastTX = tx
+		}
+		s.trafficState.UpdatedAt = now.UTC()
+		s.trafficLoaded = true
+		if err := s.store.SaveTrafficState(ctx, s.trafficState); err != nil {
+			return model.TrafficSettings{}, err
+		}
+		s.lastSavedAt = now
+	}
+
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return model.TrafficSettings{}, err
+	}
+	if err := s.store.SetSetting(ctx, TrafficSettingsKey, string(encoded)); err != nil {
+		return model.TrafficSettings{}, err
+	}
+	s.cachedAt = time.Time{}
+
+	return model.TrafficSettings{
+		ResetDay:         doc.ResetDay,
+		BillingMode:      doc.BillingMode,
+		QuotaBytes:       doc.QuotaBytes,
+		CalibrationBytes: doc.CalibrationBytes,
+	}, nil
+}
+
+func (s *Service) InvalidateCache() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cachedAt = time.Time{}
 }
 
 func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
+	now := s.nowFunc()
 	if !s.cachedAt.IsZero() && now.Sub(s.cachedAt) < 1500*time.Millisecond {
 		return s.cached, nil
 	}
@@ -120,7 +309,11 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	rx, tx, err := readNetwork()
+	iface, rx, tx, err := s.readNetFunc()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	state, settingsDoc, err := s.syncTrafficLocked(ctx, now, iface, rx, tx, false)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -140,10 +333,6 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	exits, err := s.store.ListVPNGateExits(ctx)
-	if err != nil {
-		return Snapshot{}, err
-	}
 	configVersion, err := s.store.LatestConfigVersion(ctx)
 	if err != nil {
 		return Snapshot{}, err
@@ -152,11 +341,19 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	outboundStrategy := s.loadOutboundStrategyLocked(ctx)
 
 	engineHealthy := s.engine.Healthy(ctx)
 	s.versionOnce.Do(func() {
 		s.version = s.engine.Version(ctx)
 	})
+
+	calibration := settingsDoc.CalibrationBytes
+	if settingsDoc.CalibrationCycle != "" && settingsDoc.CalibrationCycle != state.CycleKey {
+		calibration = 0
+	}
+	cycleUsed := computeCycleUsed(state.CycleRX, state.CycleTX, calibration, settingsDoc.BillingMode)
+
 	result := Snapshot{
 		Timestamp: now.UTC(),
 		Memory:    memory,
@@ -164,32 +361,29 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 		Uptime:    uptime,
 		Load:      load,
 		Network: Network{
-			UploadTotal: tx, DownloadTotal: rx,
+			Interface:        iface,
+			UploadTotal:      tx,
+			DownloadTotal:    rx,
+			CycleUsedBytes:   cycleUsed,
+			CycleRxBytes:     state.CycleRX,
+			CycleTxBytes:     state.CycleTX,
+			CycleQuotaBytes:  settingsDoc.QuotaBytes,
+			BillingMode:      settingsDoc.BillingMode,
+			ResetDay:         settingsDoc.ResetDay,
+			CycleStart:       state.CycleKey,
+			CalibrationBytes: calibration,
+			AllTimeRxBytes:   state.TotalRX,
+			AllTimeTxBytes:   state.TotalTX,
 		},
 		Services: Services{
-			JUI: "active", OpenVPN: "not-configured", SingBox: "inactive",
-			Version: s.version, ConfigVersion: configVersion,
+			JUI:              "active",
+			SingBox:          "inactive",
+			Version:          s.version,
+			ConfigVersion:    configVersion,
+			OutboundStrategy: outboundStrategy,
 		},
 		Nodes:  NodeSummary{Total: len(nodes)},
-		Exits:  ExitSummary{Total: len(exits)},
 		Events: events,
-	}
-	if len(exits) != 0 {
-		result.Services.OpenVPN = "inactive"
-	}
-	for _, exit := range exits {
-		switch exit.Status {
-		case "running":
-			result.Exits.Running++
-		case "faulted":
-			result.Exits.Faulted++
-		}
-	}
-	if result.Exits.Running != 0 {
-		result.Services.OpenVPN = "active"
-	}
-	if result.Exits.Faulted != 0 {
-		result.Services.OpenVPN = "degraded"
 	}
 	if engineHealthy {
 		result.Services.SingBox = "active"
@@ -236,6 +430,147 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	s.lastAt, s.lastCPU, s.lastRX, s.lastTX = now, cpu, rx, tx
 	s.cachedAt, s.cached = now, result
 	return result, nil
+}
+
+func (s *Service) loadOutboundStrategyLocked(ctx context.Context) string {
+	raw, err := s.store.Setting(ctx, OutboundStrategySettingKey)
+	if err == nil && model.ValidOutboundStrategy(raw) {
+		return raw
+	}
+	return model.OutboundStrategyPreferIPv4
+}
+
+func (s *Service) loadTrafficSettingsLocked(ctx context.Context) (trafficSettingsDoc, error) {
+	doc := trafficSettingsDoc{
+		ResetDay:    1,
+		BillingMode: model.TrafficBillingBidirectional,
+	}
+	raw, err := s.store.Setting(ctx, TrafficSettingsKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return doc, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return trafficSettingsDoc{ResetDay: 1, BillingMode: model.TrafficBillingBidirectional}, nil
+	}
+	if doc.ResetDay < 1 || doc.ResetDay > 28 {
+		doc.ResetDay = 1
+	}
+	if !model.ValidTrafficBillingMode(doc.BillingMode) {
+		doc.BillingMode = model.TrafficBillingBidirectional
+	}
+	return doc, nil
+}
+
+func (s *Service) syncTrafficLocked(
+	ctx context.Context,
+	now time.Time,
+	iface string,
+	rx, tx uint64,
+	forceSave bool,
+) (database.TrafficState, trafficSettingsDoc, error) {
+	settingsDoc, err := s.loadTrafficSettingsLocked(ctx)
+	if err != nil {
+		return database.TrafficState{}, trafficSettingsDoc{}, err
+	}
+	cycleKey := billingCycleKey(now, settingsDoc.ResetDay)
+
+	if !s.trafficLoaded {
+		stored, exists, err := s.store.TrafficState(ctx)
+		if err != nil {
+			return database.TrafficState{}, trafficSettingsDoc{}, err
+		}
+		if exists {
+			s.trafficState = stored
+		} else {
+			// First sample on a fresh or newly upgraded DB: seed with the
+			// current boot's counters so the cycle starts from observed usage.
+			s.trafficState = database.TrafficState{
+				Interface: iface,
+				LastRX:    rx,
+				LastTX:    tx,
+				CycleKey:  cycleKey,
+				CycleRX:   rx,
+				CycleTX:   tx,
+				TotalRX:   rx,
+				TotalTX:   tx,
+				UpdatedAt: now.UTC(),
+			}
+			forceSave = true
+		}
+		s.trafficLoaded = true
+	}
+
+	var deltaRX, deltaTX uint64
+	if s.trafficState.Interface == "" || s.trafficState.Interface == iface {
+		if rx >= s.trafficState.LastRX {
+			deltaRX = rx - s.trafficState.LastRX
+		} else {
+			// Kernel counter reset (VPS reboot): add the full post-boot counter.
+			deltaRX = rx
+		}
+		if tx >= s.trafficState.LastTX {
+			deltaTX = tx - s.trafficState.LastTX
+		} else {
+			deltaTX = tx
+		}
+	}
+
+	if s.trafficState.CycleKey != cycleKey {
+		s.trafficState.CycleKey = cycleKey
+		s.trafficState.CycleRX = 0
+		s.trafficState.CycleTX = 0
+		forceSave = true
+	}
+
+	s.trafficState.Interface = iface
+	s.trafficState.LastRX = rx
+	s.trafficState.LastTX = tx
+	s.trafficState.CycleRX += deltaRX
+	s.trafficState.CycleTX += deltaTX
+	s.trafficState.TotalRX += deltaRX
+	s.trafficState.TotalTX += deltaTX
+	s.trafficState.UpdatedAt = now.UTC()
+
+	if forceSave || s.lastSavedAt.IsZero() || now.Sub(s.lastSavedAt) >= trafficSampleInterval {
+		if err := s.store.SaveTrafficState(ctx, s.trafficState); err != nil {
+			return database.TrafficState{}, trafficSettingsDoc{}, err
+		}
+		s.lastSavedAt = now
+	}
+	return s.trafficState, settingsDoc, nil
+}
+
+func billingCycleKey(now time.Time, resetDay int) string {
+	if resetDay < 1 || resetDay > 28 {
+		resetDay = 1
+	}
+	utc := now.UTC()
+	year, month, day := utc.Date()
+	if day < resetDay {
+		month--
+		if month < time.January {
+			month = time.December
+			year--
+		}
+	}
+	return time.Date(year, month, resetDay, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+}
+
+func computeCycleUsed(rx, tx, calibration uint64, mode string) uint64 {
+	var raw uint64
+	switch mode {
+	case model.TrafficBillingUploadOnly:
+		raw = tx
+	case model.TrafficBillingMax:
+		if rx > tx {
+			raw = rx
+		} else {
+			raw = tx
+		}
+	default:
+		raw = rx + tx
+	}
+	return raw + calibration
 }
 
 func allHealthy(statuses []bool) bool {
@@ -425,33 +760,106 @@ func readDisk(path string) (Disk, error) {
 	return Disk{Total: total, Used: used, Percent: percent(used, total)}, nil
 }
 
-func readNetwork() (uint64, uint64, error) {
-	data, err := os.ReadFile("/proc/net/dev")
+func readPrimaryNetwork() (string, uint64, uint64, error) {
+	routeData, _ := os.ReadFile("/proc/net/route")
+	preferred := parseDefaultRouteInterface(string(routeData))
+	devData, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
-		return 0, 0, err
+		return "", 0, 0, err
 	}
-	return parseNetwork(string(data))
+	return parseNetworkForInterface(string(devData), preferred)
+}
+
+func parseDefaultRouteInterface(routeData string) string {
+	bestIface := ""
+	bestMetric := int64(1<<62 - 1)
+	for index, line := range strings.Split(routeData, "\n") {
+		if index == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 8 {
+			continue
+		}
+		iface := fields[0]
+		if isVirtualInterface(iface) || fields[1] != "00000000" {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 64)
+		if err != nil || flags&0x1 == 0 {
+			continue
+		}
+		metric, err := strconv.ParseInt(fields[6], 10, 64)
+		if err != nil {
+			metric = 0
+		}
+		if bestIface == "" || metric < bestMetric {
+			bestIface = iface
+			bestMetric = metric
+		}
+	}
+	return bestIface
+}
+
+func isVirtualInterface(name string) bool {
+	if name == "" || name == "lo" {
+		return true
+	}
+	for _, prefix := range []string{
+		"tun", "tap", "wg", "docker", "br-", "veth", "virbr", "tailscale", "utun", "cni", "flannel", "cali", "kube",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseNetwork(data string) (uint64, uint64, error) {
-	var rx, tx uint64
+	_, rx, tx, err := parseNetworkForInterface(data, "")
+	return rx, tx, err
+}
+
+func parseNetworkForInterface(data, preferred string) (string, uint64, uint64, error) {
+	type counters struct {
+		rx uint64
+		tx uint64
+	}
+	byIface := make(map[string]counters)
+	var order []string
 	for _, line := range strings.Split(data, "\n") {
 		fields := strings.Fields(strings.ReplaceAll(line, ":", " "))
-		if len(fields) < 17 || fields[0] == "lo" {
+		if len(fields) < 17 || isVirtualInterface(fields[0]) {
 			continue
 		}
 		received, err := strconv.ParseUint(fields[1], 10, 64)
 		if err != nil {
-			return 0, 0, fmt.Errorf("parse receive bytes for %s: %w", fields[0], err)
+			return "", 0, 0, fmt.Errorf("parse receive bytes for %s: %w", fields[0], err)
 		}
 		transmitted, err := strconv.ParseUint(fields[9], 10, 64)
 		if err != nil {
-			return 0, 0, fmt.Errorf("parse transmit bytes for %s: %w", fields[0], err)
+			return "", 0, 0, fmt.Errorf("parse transmit bytes for %s: %w", fields[0], err)
 		}
-		rx += received
-		tx += transmitted
+		byIface[fields[0]] = counters{rx: received, tx: transmitted}
+		order = append(order, fields[0])
 	}
-	return rx, tx, nil
+	if preferred != "" {
+		if c, ok := byIface[preferred]; ok {
+			return preferred, c.rx, c.tx, nil
+		}
+	}
+	var rx, tx uint64
+	for _, name := range order {
+		rx += byIface[name].rx
+		tx += byIface[name].tx
+	}
+	label := ""
+	if len(order) == 1 {
+		label = order[0]
+	} else if len(order) > 1 {
+		label = strings.Join(order, "+")
+	}
+	return label, rx, tx, nil
 }
 
 func calculateRates(currentCPU, previousCPU cpuTimes, tx, previousTX, rx, previousRX uint64, seconds float64) (float64, uint64, uint64) {

@@ -124,8 +124,8 @@ func TestExplicitMigrationsAndEvents(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("schema version = %d, want 10", version)
+	if version != 11 {
+		t.Fatalf("schema version = %d, want 11", version)
 	}
 	if err := store.RecordEvent(context.Background(), "info", "test_event", "测试事件"); err != nil {
 		t.Fatal(err)
@@ -243,8 +243,9 @@ func TestMigrationFromRealVersionSixShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	statements := []string{
-		`DROP TABLE vpngate_exits`,
-		`DROP TABLE vpngate_candidates`,
+		`DROP TABLE IF EXISTS traffic_state`,
+		`DROP TABLE IF EXISTS vpngate_exits`,
+		`DROP TABLE IF EXISTS vpngate_candidates`,
 		`ALTER TABLE outbounds DROP COLUMN managed_kind`,
 		`DROP INDEX nodes_outbound_idx`,
 		`ALTER TABLE nodes DROP COLUMN outbound_id`,
@@ -269,8 +270,8 @@ func TestMigrationFromRealVersionSixShape(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("migrated schema version = %d, want 10", version)
+	if version != 11 {
+		t.Fatalf("migrated schema version = %d, want 11", version)
 	}
 	if outbounds, err := store.ListOutbounds(context.Background()); err != nil || len(outbounds) != 0 {
 		t.Fatalf("migrated outbounds = %#v, err=%v", outbounds, err)

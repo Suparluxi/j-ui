@@ -38,7 +38,6 @@ func TestRestoreCleansTargetFirewallBeforeFailedTargetRollback(t *testing.T) {
 	oldSystemctl := systemctlCommand
 	oldVerify := verifyStartedServices
 	oldCleanup := cleanupStateFirewall
-	oldVPNCleanup := cleanupVPNGateState
 	oldLoadRules := loadRecoveryRules
 	oldMergeRules := mergeRecoveryRules
 	oldLockPath := lifecycleLockPath
@@ -46,24 +45,12 @@ func TestRestoreCleansTargetFirewallBeforeFailedTargetRollback(t *testing.T) {
 		systemctlCommand = oldSystemctl
 		verifyStartedServices = oldVerify
 		cleanupStateFirewall = oldCleanup
-		cleanupVPNGateState = oldVPNCleanup
 		loadRecoveryRules = oldLoadRules
 		mergeRecoveryRules = oldMergeRules
 		lifecycleLockPath = oldLockPath
 	})
 	lifecycleLockPath = filepath.Join(root, "j-ui-lifecycle.lock")
 	systemctlCommand = func(...string) error { return nil }
-	vpnCleanupCalls := 0
-	cleanupVPNGateState = func(_ context.Context, cfg config.Config) error {
-		vpnCleanupCalls++
-		if vpnCleanupCalls == 1 && cfg.DataDir != current.DataDir {
-			t.Fatalf("current VPNGate cleanup config = %#v", cfg)
-		}
-		if vpnCleanupCalls == 2 && cfg.ListenAddress != "127.0.0.1:9090" {
-			t.Fatalf("target VPNGate cleanup config = %#v", cfg)
-		}
-		return nil
-	}
 	cleanupCalls := 0
 	cleanupStateFirewall = func(config.Config) error {
 		cleanupCalls++
@@ -108,9 +95,6 @@ func TestRestoreCleansTargetFirewallBeforeFailedTargetRollback(t *testing.T) {
 	}
 	if cleanupCalls != 2 {
 		t.Fatalf("firewall cleanup calls = %d, want current and failed target", cleanupCalls)
-	}
-	if vpnCleanupCalls != 2 {
-		t.Fatalf("VPNGate cleanup calls = %d, want current and failed target", vpnCleanupCalls)
 	}
 	if mergeCalls != 1 {
 		t.Fatalf("firewall recovery merge calls = %d", mergeCalls)

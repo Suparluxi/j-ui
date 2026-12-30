@@ -398,67 +398,6 @@ func TestAuthenticatedLifecycleAndTokenReset(t *testing.T) {
 		bytes.Contains(clearedPrerequisites.Body.Bytes(), []byte("argo.example.com")) {
 		t.Fatalf("clear protocol prerequisite status = %d body=%s", clearedPrerequisites.Code, clearedPrerequisites.Body.String())
 	}
-	openVPNConfig := "client\ndev tun\nproto udp\nremote old.example 1194\n" +
-		"<ca>\nCA\n</ca>\n<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n"
-	if err := app.Store.ReplaceVPNGateCandidates(context.Background(), []model.VPNGateCandidate{
-		{
-			HostName: "vpn-test", IP: "198.51.100.40", Score: 100, Ping: 20,
-			Speed: 10_000_000, CountryLong: "Japan", CountryShort: "JP",
-			NumSessions: 1, Uptime: 1000, FetchedAt: time.Now().UTC(), OpenVPNConfig: openVPNConfig,
-		},
-		{
-			HostName: "vpn-no-ping", IP: "198.51.100.41", Score: 90, Ping: 0,
-			Speed: 20_000_000, CountryLong: "Japan", CountryShort: "JP",
-			NumSessions: 1, Uptime: 1000, FetchedAt: time.Now().UTC(), OpenVPNConfig: openVPNConfig,
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	filteredRegions := performJSON(handler, http.MethodGet,
-		"/api/v1/vpngate/regions?maxPing=1000&minSpeed=1000000&maxSessions=100",
-		nil, cookie.String(), "")
-	if filteredRegions.Code != http.StatusOK ||
-		!bytes.Contains(filteredRegions.Body.Bytes(), []byte(`"availableCount":2`)) ||
-		!bytes.Contains(filteredRegions.Body.Bytes(), []byte(`"count":2`)) ||
-		!bytes.Contains(filteredRegions.Body.Bytes(), []byte(`"nameZh":"日本"`)) {
-		t.Fatalf("VPNGate regions status = %d body=%s", filteredRegions.Code, filteredRegions.Body.String())
-	}
-	inspection := performJSON(handler, http.MethodPost,
-		"/api/v1/vpngate/inspect", map[string]any{"hostName": "vpn-test"}, cookie.String(), session.CSRFToken)
-	if inspection.Code != http.StatusOK ||
-		!bytes.Contains(inspection.Body.Bytes(), []byte(`"provider":"本地模拟数据（生产环境使用 ip.net.coffee）"`)) ||
-		!bytes.Contains(inspection.Body.Bytes(), []byte(`"pingMs":20`)) ||
-		!bytes.Contains(inspection.Body.Bytes(), []byte(`"speedBitsPerSecond":10000000`)) ||
-		!bytes.Contains(inspection.Body.Bytes(), []byte(`"trustScore":90`)) ||
-		bytes.Contains(inspection.Body.Bytes(), []byte(`"verdict"`)) ||
-		bytes.Contains(inspection.Body.Bytes(), []byte(`"vps"`)) ||
-		bytes.Contains(inspection.Body.Bytes(), []byte(`"speedBytesPerSecond"`)) {
-		t.Fatalf("VPNGate inspection status = %d body=%s", inspection.Code, inspection.Body.String())
-	}
-	createdVPNExit := performJSON(handler, http.MethodPost, "/api/v1/vpngate/outbounds", map[string]any{
-		"name": "VPN test", "country": "JP", "durationMinutes": 30,
-		"failurePolicy": "block",
-	}, cookie.String(), session.CSRFToken)
-	if createdVPNExit.Code != http.StatusCreated {
-		t.Fatalf("create VPNGate exit status = %d body=%s", createdVPNExit.Code, createdVPNExit.Body.String())
-	}
-	var vpnExit struct {
-		ID         int64  `json:"id"`
-		OutboundID int64  `json:"outboundId"`
-		Status     string `json:"status"`
-	}
-	if err := json.NewDecoder(createdVPNExit.Body).Decode(&vpnExit); err != nil {
-		t.Fatal(err)
-	}
-	if vpnExit.Status != "running" || vpnExit.OutboundID == 0 {
-		t.Fatalf("VPNGate exit = %#v", vpnExit)
-	}
-	deletedVPNExit := performJSON(handler, http.MethodDelete,
-		fmt.Sprintf("/api/v1/vpngate/outbounds/%d", vpnExit.ID), nil,
-		cookie.String(), session.CSRFToken)
-	if deletedVPNExit.Code != http.StatusNoContent {
-		t.Fatalf("delete VPNGate exit status = %d body=%s", deletedVPNExit.Code, deletedVPNExit.Body.String())
-	}
 	invalidOutbound := performJSON(handler, http.MethodPost, "/api/v1/outbounds", map[string]any{
 		"name": "invalid", "type": "socks5", "server": "bad@host:1080",
 		"port": 1080, "enabled": true,
@@ -586,13 +525,6 @@ func TestAuthenticatedLifecycleAndTokenReset(t *testing.T) {
 	if manualOutbound.Server != "proxy.example.com" || manualOutbound.Port != 1443 {
 		t.Fatalf("normalized manual outbound = %s:%d", manualOutbound.Server, manualOutbound.Port)
 	}
-	vpnGateExitsAfterManual, err := app.Store.ListVPNGateExits(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(vpnGateExitsAfterManual) != 0 {
-		t.Fatalf("manual upstream consumed VPNGate tunnel slots: %#v", vpnGateExitsAfterManual)
-	}
 	beforeRejected, err := app.Store.ListOutbounds(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -619,151 +551,15 @@ func TestAuthenticatedLifecycleAndTokenReset(t *testing.T) {
 		},
 	))
 
-	vpnResidential := performJSON(handler, http.MethodPost, "/api/v1/residential-nodes/vpngate", map[string]any{
-		"nodeId": createdNode.ID, "country": "JP", "candidateHostName": "vpn-test",
-		"durationMinutes": 30, "failurePolicy": "block", "maxPing": 1000,
-		"minSpeedMbps": 1, "maxSessions": 100,
-	}, cookie.String(), session.CSRFToken)
-	if vpnResidential.Code != http.StatusAccepted {
-		t.Fatalf("create VPNGate residential node status = %d body=%s", vpnResidential.Code, vpnResidential.Body.String())
-	}
-	var queuedVPNResidential struct {
-		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(vpnResidential.Body).Decode(&queuedVPNResidential); err != nil {
-		t.Fatal(err)
-	}
-	vpnResidentialBody := waitResidentialJob(t, handler, queuedVPNResidential.ID, cookie.String(), session.CSRFToken)
-	var vpnTemporary struct {
-		Node   model.Node `json:"node"`
-		URI    string     `json:"uri"`
-		ExitID int64      `json:"exitId"`
-	}
-	if err := json.Unmarshal(vpnResidentialBody, &vpnTemporary); err != nil {
-		t.Fatal(err)
-	}
-	if !vpnTemporary.Node.Enabled || vpnTemporary.Node.OutboundID == nil || vpnTemporary.URI == "" ||
-		vpnTemporary.ExitID == 0 || !strings.Contains(vpnTemporary.Node.Name, "丨S-JP丨XTLS-Reality_") ||
-		vpnTemporary.Node.Settings["jui_temporary_country"] != "JP" {
-		t.Fatalf("VPNGate temporary node = %#v uri=%q exit=%d", vpnTemporary.Node, vpnTemporary.URI, vpnTemporary.ExitID)
-	}
-	if vpnTemporary.Node.Port == manualTemporary.Node.Port {
-		t.Fatalf("temporary nodes reused active port %d", vpnTemporary.Node.Port)
-	}
-	sharedVPNResidential := performJSON(handler, http.MethodPost, "/api/v1/residential-nodes/vpngate", map[string]any{
-		"nodeId": createdNode.ID, "country": "JP", "candidateHostName": "vpn-test",
-		"durationMinutes": 30, "failurePolicy": "block",
-	}, cookie.String(), session.CSRFToken)
-	if sharedVPNResidential.Code != http.StatusAccepted {
-		t.Fatalf("create second node on VPNGate tunnel status = %d body=%s", sharedVPNResidential.Code, sharedVPNResidential.Body.String())
-	}
-	var queuedSharedVPN struct {
-		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(sharedVPNResidential.Body).Decode(&queuedSharedVPN); err != nil {
-		t.Fatal(err)
-	}
-	sharedVPNResidentialBody := waitResidentialJob(t, handler, queuedSharedVPN.ID, cookie.String(), session.CSRFToken)
-	var sharedVPN struct {
-		Node       model.Node `json:"node"`
-		ExitID     int64      `json:"exitId"`
-		ReusedExit bool       `json:"reusedExit"`
-	}
-	if err := json.Unmarshal(sharedVPNResidentialBody, &sharedVPN); err != nil {
-		t.Fatal(err)
-	}
-	if !sharedVPN.ReusedExit || sharedVPN.ExitID != vpnTemporary.ExitID ||
-		sharedVPN.Node.OutboundID == nil || *sharedVPN.Node.OutboundID != *vpnTemporary.Node.OutboundID ||
-		sharedVPN.Node.Port == vpnTemporary.Node.Port {
-		t.Fatalf("shared VPNGate node = %#v", sharedVPN)
-	}
-	expiringNode, err := app.Store.Node(context.Background(), vpnTemporary.Node.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiredAt := time.Now().UTC().Add(-time.Second)
-	expiringNode.Settings["jui_temporary_expires_at"] = expiredAt.Format(time.RFC3339)
-	if err := app.Store.UpdateNode(context.Background(), expiringNode); err != nil {
-		t.Fatal(err)
-	}
-	sharedExpiringNode, err := app.Store.Node(context.Background(), sharedVPN.Node.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sharedExpiringNode.Settings["jui_temporary_expires_at"] = expiredAt.Format(time.RFC3339)
-	if err := app.Store.UpdateNode(context.Background(), sharedExpiringNode); err != nil {
-		t.Fatal(err)
-	}
-	expiringExit, err := app.Store.VPNGateExit(context.Background(), vpnTemporary.ExitID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiringExit.ExpiresAt = &expiredAt
-	if err := app.Store.UpdateVPNGateExit(context.Background(), expiringExit); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Nodes.ExpireTemporary(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.Nodes.Get(context.Background(), expiringNode.ID); err == nil {
-		t.Fatal("expired VPNGate node record still exists")
-	}
-	if _, err := app.Nodes.Get(context.Background(), sharedExpiringNode.ID); err == nil {
-		t.Fatal("second expired VPNGate node record still exists")
-	}
-	if err := app.VPNGate.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.Store.Outbound(context.Background(), *expiringNode.OutboundID); err == nil {
-		t.Fatal("expired VPNGate outbound record still exists")
-	}
-	remainingExits, err := app.VPNGate.Exits(context.Background())
-	if err != nil || len(remainingExits) != 0 {
-		t.Fatalf("VPNGate exits after expiry cleanup = %#v err=%v", remainingExits, err)
-	}
-	if _, err := app.Nodes.Get(context.Background(), manualTemporary.Node.ID); err != nil {
-		t.Fatalf("permanent manual residential node was removed: %v", err)
-	}
-
-	permanentVPNResidential := performJSON(handler, http.MethodPost, "/api/v1/residential-nodes/vpngate", map[string]any{
-		"nodeId": createdNode.ID, "country": "JP", "candidateHostName": "vpn-test",
-		"durationMinutes": 0, "permanent": true, "failurePolicy": "block", "maxPing": 1000,
-		"minSpeedMbps": 1, "maxSessions": 100,
-	}, cookie.String(), session.CSRFToken)
-	if permanentVPNResidential.Code != http.StatusAccepted {
-		t.Fatalf("create permanent VPNGate node status = %d body=%s", permanentVPNResidential.Code, permanentVPNResidential.Body.String())
-	}
-	var queuedPermanentVPN struct {
-		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(permanentVPNResidential.Body).Decode(&queuedPermanentVPN); err != nil {
-		t.Fatal(err)
-	}
-	permanentVPNResidentialBody := waitResidentialJob(t, handler, queuedPermanentVPN.ID, cookie.String(), session.CSRFToken)
-	var permanentVPN struct {
-		Node model.Node `json:"node"`
-	}
-	if err := json.Unmarshal(permanentVPNResidentialBody, &permanentVPN); err != nil {
-		t.Fatal(err)
-	}
-	if permanentVPN.Node.Settings["jui_temporary_expires_at"] != nil {
-		t.Fatalf("permanent VPNGate node has expiry: %#v", permanentVPN.Node.Settings)
-	}
 	wrongResidentialDelete := performJSON(handler, http.MethodDelete,
 		fmt.Sprintf("/api/v1/residential-nodes/%d", createdNode.ID), nil,
 		cookie.String(), session.CSRFToken)
 	assertAPIError(t, wrongResidentialDelete, http.StatusConflict, "not_temporary_node")
-	for _, temporaryID := range []int64{manualTemporary.Node.ID, permanentVPN.Node.ID} {
-		deleted := performJSON(handler, http.MethodDelete,
-			fmt.Sprintf("/api/v1/residential-nodes/%d", temporaryID), nil,
-			cookie.String(), session.CSRFToken)
-		if deleted.Code != http.StatusNoContent {
-			t.Fatalf("delete residential node %d status = %d body=%s", temporaryID, deleted.Code, deleted.Body.String())
-		}
-	}
-	remainingExits, err = app.VPNGate.Exits(context.Background())
-	if err != nil || len(remainingExits) != 0 {
-		t.Fatalf("VPNGate exits after residential cleanup = %#v err=%v", remainingExits, err)
+	deleted := performJSON(handler, http.MethodDelete,
+		fmt.Sprintf("/api/v1/residential-nodes/%d", manualTemporary.Node.ID), nil,
+		cookie.String(), session.CSRFToken)
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("delete residential node %d status = %d body=%s", manualTemporary.Node.ID, deleted.Code, deleted.Body.String())
 	}
 	argoCreated := performJSON(handler, http.MethodPost, "/api/v1/nodes", map[string]any{
 		"name": "Argo", "protocol": "vless_argo", "listen": "127.0.0.1",
@@ -1157,6 +953,87 @@ func TestLoginLimiterSeparatesClientsBehindLoopbackProxy(t *testing.T) {
 	}
 }
 
+func TestV12SettingsEndpoints(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Config{
+		ListenAddress: "127.0.0.1:8080",
+		DataDir:       filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "config"),
+		DatabasePath:  filepath.Join(root, "data", "j-ui.db"),
+		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
+		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
+		SessionTTL:    time.Hour, MockEngine: true,
+	}
+	app, err := application.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
+	loginResp := performJSON(handler, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin", "password": app.Credentials.Password,
+	}, "", "")
+	if loginResp.Code != http.StatusOK {
+		t.Fatalf("login status = %d", loginResp.Code)
+	}
+	cookie := loginResp.Result().Cookies()[0]
+	var session struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(loginResp.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+
+	// Outbound strategy defaults to prefer_ipv4 and updates cleanly to ipv4_only.
+	getStrat := performJSON(handler, http.MethodGet, "/api/v1/settings/outbound-strategy", nil, cookie.String(), "")
+	if getStrat.Code != http.StatusOK || !bytes.Contains(getStrat.Body.Bytes(), []byte(`"prefer_ipv4"`)) {
+		t.Fatalf("get outbound strategy = %d %s", getStrat.Code, getStrat.Body.String())
+	}
+	putStrat := performJSON(handler, http.MethodPut, "/api/v1/settings/outbound-strategy",
+		map[string]any{"strategy": "ipv4_only"}, cookie.String(), session.CSRFToken)
+	if putStrat.Code != http.StatusOK || !bytes.Contains(putStrat.Body.Bytes(), []byte(`"ipv4_only"`)) {
+		t.Fatalf("put outbound strategy = %d %s", putStrat.Code, putStrat.Body.String())
+	}
+	badStrat := performJSON(handler, http.MethodPut, "/api/v1/settings/outbound-strategy",
+		map[string]any{"strategy": "invalid"}, cookie.String(), session.CSRFToken)
+	assertAPIError(t, badStrat, http.StatusBadRequest, "validation_failed")
+
+	// Traffic settings & calibration persist and reflect immediately in /api/v1/system/status.
+	putTraffic := performJSON(handler, http.MethodPut, "/api/v1/settings/traffic", map[string]any{
+		"resetDay": 5, "billingMode": "bidirectional", "quotaBytes": uint64(1073741824000),
+		"calibratedUsedBytes": uint64(382413137510),
+	}, cookie.String(), session.CSRFToken)
+	if putTraffic.Code != http.StatusOK {
+		t.Fatalf("put traffic settings = %d %s", putTraffic.Code, putTraffic.Body.String())
+	}
+	statusResp := performJSON(handler, http.MethodGet, "/api/v1/system/status", nil, cookie.String(), "")
+	if statusResp.Code != http.StatusOK ||
+		!bytes.Contains(statusResp.Body.Bytes(), []byte(`"outboundStrategy":"ipv4_only"`)) ||
+		!bytes.Contains(statusResp.Body.Bytes(), []byte(`"resetDay":5`)) {
+		t.Fatalf("system status = %d %s", statusResp.Code, statusResp.Body.String())
+	}
+
+	// Custom subscription rules persist and appear in rendered Clash YAML.
+	putHost := performJSON(handler, http.MethodPut, "/api/v1/settings/public-host",
+		map[string]any{"publicHost": "203.0.113.10"}, cookie.String(), session.CSRFToken)
+	if putHost.Code != http.StatusOK {
+		t.Fatalf("put public host = %d %s", putHost.Code, putHost.Body.String())
+	}
+	putRules := performJSON(handler, http.MethodPut, "/api/v1/settings/subscription-rules", map[string]any{
+		"directDomains": []string{"mybank.cn"},
+		"proxyDomains":  []string{"special.ai"},
+		"blockQuic":     true,
+	}, cookie.String(), session.CSRFToken)
+	if putRules.Code != http.StatusOK {
+		t.Fatalf("put subscription rules = %d %s", putRules.Code, putRules.Body.String())
+	}
+	preview := performJSON(handler, http.MethodGet, "/api/v1/subscription/preview?format=clash", nil, cookie.String(), "")
+	if preview.Code != http.StatusOK ||
+		!bytes.Contains(preview.Body.Bytes(), []byte("DOMAIN-SUFFIX,mybank.cn,DIRECT")) ||
+		!bytes.Contains(preview.Body.Bytes(), []byte("DOMAIN-SUFFIX,special.ai,PROXY")) {
+		t.Fatalf("clash preview = %d %s", preview.Code, preview.Body.String())
+	}
+}
+
 func assertAPIError(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	if response.Code != status {
@@ -1171,41 +1048,6 @@ func assertAPIError(t *testing.T, response *httptest.ResponseRecorder, status in
 	if body.Code != code {
 		t.Fatalf("API error code = %q, want %q", body.Code, code)
 	}
-}
-
-func waitResidentialJob(t *testing.T, handler http.Handler, id, cookie, csrf string) []byte {
-	t.Helper()
-	for attempt := 0; attempt < 500; attempt++ {
-		response := performJSON(handler, http.MethodGet,
-			"/api/v1/residential-nodes/jobs/"+id, nil, cookie, csrf)
-		if response.Code != http.StatusOK {
-			t.Fatalf("residential job %q status = %d body=%s", id, response.Code, response.Body.String())
-		}
-		body := append([]byte(nil), response.Body.Bytes()...)
-		var job struct {
-			Status  string `json:"status"`
-			Message string `json:"message"`
-			Error   *struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal(body, &job); err != nil {
-			t.Fatalf("decode residential job %q: %v; body=%s", id, err, body)
-		}
-		switch job.Status {
-		case "succeeded":
-			return body
-		case "failed":
-			if job.Error != nil {
-				t.Fatalf("residential job %q failed: %s (%s)", id, job.Error.Message, job.Error.Code)
-			}
-			t.Fatalf("residential job %q failed: %s", id, job.Message)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("residential job %q did not complete", id)
-	return nil
 }
 
 func performJSON(handler http.Handler, method, path string, value any, cookie, csrf string) *httptest.ResponseRecorder {

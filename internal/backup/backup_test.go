@@ -11,7 +11,6 @@ import (
 	"github.com/Suparluxi/j-ui/internal/application"
 	"github.com/Suparluxi/j-ui/internal/backup"
 	"github.com/Suparluxi/j-ui/internal/config"
-	"github.com/Suparluxi/j-ui/internal/model"
 	nodeservice "github.com/Suparluxi/j-ui/internal/node"
 	"github.com/Suparluxi/j-ui/internal/secure"
 	_ "modernc.org/sqlite"
@@ -117,46 +116,6 @@ func TestRestoreRejectsCorruptedOutboundCredential(t *testing.T) {
 	restored := testConfig(filepath.Join(root, "restored"))
 	if err := backup.Restore(archive, restored.DataDir, restored.ConfigDir); err == nil {
 		t.Fatal("restore accepted an undecryptable outbound credential")
-	}
-}
-
-func TestRestoreRejectsCorruptedVPNGateCandidate(t *testing.T) {
-	root := t.TempDir()
-	source := testConfig(filepath.Join(root, "source"))
-	app, err := application.New(context.Background(), source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Store.ReplaceVPNGateCandidates(context.Background(), []model.VPNGateCandidate{{
-		HostName: "vpn.example", IP: "198.51.100.10",
-		CountryLong: "Japan", CountryShort: "JP",
-		OpenVPNConfig: "client\nremote 198.51.100.10 1194 udp\n",
-		FetchedAt:     time.Now().UTC(),
-	}}); err != nil {
-		app.Close()
-		t.Fatal(err)
-	}
-	if err := app.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", source.DatabasePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE vpngate_candidates SET config_enc = 'corrupted'`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	archive := filepath.Join(root, "corrupted-vpngate.tar.gz")
-	if err := backup.Create(archive, source.DataDir, source.ConfigDir); err != nil {
-		t.Fatal(err)
-	}
-	restored := testConfig(filepath.Join(root, "restored"))
-	if err := backup.Restore(archive, restored.DataDir, restored.ConfigDir); err == nil {
-		t.Fatal("restore accepted an undecryptable VPNGate candidate")
 	}
 }
 

@@ -18,7 +18,6 @@ JUI_DATA_DIR=/srv/j-ui/data
 JUI_CONFIG_DIR='/srv/j-ui/config'
 JUI_SINGBOX_BINARY=/opt/j-ui/sing-box
 JUI_ENGINE_MODE=mock
-JUI_VPNGATE_MAX_EXITS=3
 JUI_NODE_START_PORT=9001
 PATH=/attacker/bin
 `)
@@ -31,7 +30,7 @@ PATH=/attacker/bin
 		cfg.SecretKeyPath != "/srv/j-ui/config/secret.key" ||
 		cfg.SingBoxConfig != "/srv/j-ui/config/sing-box.json" ||
 		cfg.SingBoxBinary != "/opt/j-ui/sing-box" ||
-		!cfg.MockEngine || cfg.VPNGateMaxExits != 3 || cfg.NodeStartPort != 9001 {
+		!cfg.MockEngine || cfg.NodeStartPort != 9001 {
 		t.Fatalf("loaded config = %#v", cfg)
 	}
 }
@@ -43,12 +42,12 @@ func TestLoadFromFileDefaultsToCloudflareHTTPSPort(t *testing.T) {
 	}
 }
 
-func TestVPNGateMaximumFallsBackForUnsafeValues(t *testing.T) {
+func TestNodeStartPortFallsBackForUnsafeValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "j-ui.env")
-	if err := os.WriteFile(path, []byte("JUI_VPNGATE_MAX_EXITS=99\nJUI_NODE_START_PORT=70000\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("JUI_NODE_START_PORT=70000\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if cfg := LoadFromFile(path); cfg.VPNGateMaxExits != 5 || cfg.NodeStartPort != 8881 {
+	if cfg := LoadFromFile(path); cfg.NodeStartPort != 8881 {
 		t.Fatalf("unsafe values were not reset: %#v", cfg)
 	}
 }
