@@ -395,6 +395,7 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 		autoNames = []string{"DIRECT"}
 	}
 	selectProxies := append(append([]string{"AUTO"}, names...), "DIRECT")
+	globalProxies := append(append([]string{"PROXY", "AUTO"}, names...), "DIRECT")
 	proxyGroups := []map[string]any{
 		{"name": "PROXY", "type": "select", "proxies": selectProxies},
 		{
@@ -406,6 +407,7 @@ func ClashWithProfile(items []item, profile string, extraDirectHosts ...string) 
 			"lazy":      true,
 			"proxies":   autoNames,
 		},
+		{"name": "GLOBAL", "type": "select", "proxies": globalProxies},
 	}
 
 	if profile == ClashProfileGlobal {

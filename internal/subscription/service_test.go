@@ -599,6 +599,19 @@ func TestClashProfilesSupportAntiLeakSplitAndGlobal(t *testing.T) {
 	if splitDoc.TUN["strict-route"] != true || splitDoc.Sniffer["enable"] != true || splitDoc.DNS["enable"] != true {
 		t.Fatalf("expected dns/tun/sniffer enabled in split profile:\n%s", splitText)
 	}
+	var globalGroup map[string]any
+	for _, group := range splitDoc.Groups {
+		if group["name"] == "GLOBAL" {
+			globalGroup = group
+			break
+		}
+	}
+	if globalGroup == nil {
+		t.Fatalf("expected explicit GLOBAL proxy group in split profile:\n%s", splitText)
+	}
+	if groupProxies, ok := globalGroup["proxies"].([]any); !ok || len(groupProxies) == 0 || groupProxies[0] != "PROXY" {
+		t.Fatalf("expected GLOBAL proxy group to default to PROXY, got %#v", globalGroup["proxies"])
+	}
 
 	globalBody, err := ClashWithProfile(items, ClashProfileGlobal, "203.0.113.10", "panel.example.com")
 	if err != nil {
