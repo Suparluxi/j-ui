@@ -114,9 +114,17 @@ const (
 
 func DefaultSubscriptionRules() model.SubscriptionRules {
 	return model.SubscriptionRules{
-		DirectDomains: []string{},
-		ProxyDomains:  []string{},
-		BlockQUIC:     true,
+		DirectDomains: []string{
+			"spaceship.com",
+			"spaceship-cdn.com",
+			"namecheap.com",
+			"porkbun.com",
+			"dynadot.com",
+			"namesilo.com",
+			"wise.com",
+		},
+		ProxyDomains: []string{},
+		BlockQUIC:    true,
 	}
 }
 
