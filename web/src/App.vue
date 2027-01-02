@@ -5,6 +5,7 @@ import { download, request, setCSRF, type ApiError } from "./api";
 import CommonNodesModal from "./components/CommonNodesModal.vue";
 import DropdownField from "./components/DropdownField.vue";
 import CountryFlag from "./components/CountryFlag.vue";
+import { ISO_COUNTRY_CODES } from "./countries";
 import NodeFormModal from "./components/NodeFormModal.vue";
 import LandingPanel from "./components/LandingPanel.vue";
 import type { FleetOverview, RemoteServerView, ServiceMonitorView } from "./fleet";
@@ -311,8 +312,6 @@ const countryNamesZh: Record<string, string> = {
   SE: "瑞典", CH: "瑞士", TW: "中国台湾", TH: "泰国", TR: "土耳其", UA: "乌克兰", AE: "阿联酋",
   GB: "英国", US: "美国", VN: "越南"
 };
-const isoCountryCodes = `AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW`.split(" ");
-
 function displayDateTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString(language.value);
@@ -322,7 +321,7 @@ const countryOptions = computed(() => {
   const names = new Intl.DisplayNames([language.value], { type: "region" });
   const namesChinese = new Intl.DisplayNames(["zh-CN"], { type: "region" });
   const namesEnglish = new Intl.DisplayNames(["en"], { type: "region" });
-  return isoCountryCodes.map(code => {
+  return ISO_COUNTRY_CODES.map(code => {
     const fullName = names.of(code) || (language.value === "zh-CN" ? countryNamesZh[code] : code) || code;
     return {
       value: code,

@@ -32,7 +32,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/subscription"
 )
 
-var Version = "2.0.0"
+var Version = "2.0.1"
 
 const countryLookupBaseURL = "https://ip.net.coffee/api/ip/lookup/"
 

@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-var Version = "2.0.0"
+var Version = "2.0.1"
 
 const (
 	reportPath      = "/api/v1/agent/report"

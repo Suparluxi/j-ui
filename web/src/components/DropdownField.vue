@@ -182,7 +182,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutsi
 .dropdown-field { position: relative; }
 .dropdown-field input { padding-right: 58px; }
 .dropdown-field.has-icon input { padding-left: 48px; }
-.dropdown-field.has-flag input { padding-left: 40px; }
+.dropdown-field.has-flag input { padding-left: 42px; }
 .dropdown-selected-flag { position: absolute; top: 50%; left: 14px; z-index: 2; transform: translateY(-50%); pointer-events: none; }
 .dropdown-option-flag { flex: 0 0 auto; }
 .dropdown-selected-icon {
@@ -190,7 +190,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutsi
   border-radius: 3px; object-fit: cover; transform: translateY(-50%); pointer-events: none;
 }
 .dropdown-selected-icon-text {
-  display: grid; height: 25px; place-items: center; font-family: "Twemoji Country Flags", sans-serif;
+  display: grid; height: 25px; place-items: center; font-family: sans-serif;
   font-size: 23px; line-height: 1;
 }
 .dropdown-field input[readonly]:not(:disabled) { cursor: text; }
@@ -259,7 +259,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutsi
 }
 .dropdown-option-copy { display: flex; min-width: 0; align-items: center; gap: 9px; overflow-wrap: anywhere; }
 .dropdown-option-copy img { width: 25px; height: 17px; flex: 0 0 auto; border-radius: 3px; object-fit: cover; }
-.dropdown-option-icon-text { width: 25px; flex: 0 0 auto; font-family: "Twemoji Country Flags", sans-serif; font-size: 21px; line-height: 1; }
+.dropdown-option-icon-text { width: 25px; flex: 0 0 auto; font-family: sans-serif; font-size: 21px; line-height: 1; }
 .dropdown-option-copy span { min-width: 0; }
 .dropdown-option:hover, .dropdown-option.selected { color: #4338ca; background: #eef2ff; }
 .dropdown-option:disabled { cursor: not-allowed; opacity: .45; }

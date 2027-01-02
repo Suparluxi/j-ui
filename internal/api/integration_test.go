@@ -1057,7 +1057,7 @@ func TestFleetAgentReportAndManagementAPI(t *testing.T) {
 	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
 
 	health := performJSON(handler, http.MethodGet, "/api/v1/health", nil, "", "")
-	if health.Code != http.StatusOK || !bytes.Contains(health.Body.Bytes(), []byte(`"version":"2.0.0"`)) {
+	if health.Code != http.StatusOK || !bytes.Contains(health.Body.Bytes(), []byte(`"version":"2.0.1"`)) {
 		t.Fatalf("health = %d %s", health.Code, health.Body.String())
 	}
 	unauthorizedOverview := performJSON(handler, http.MethodGet, "/api/v1/fleet/overview", nil, "", "")

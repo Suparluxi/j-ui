@@ -2,6 +2,14 @@
 
 本文件记录 J-UI 的版本变更历史，版本号遵循语义化版本规范。
 
+## [v2.0.1] - 2027-01-02
+
+### 修复与优化
+- **补全全部 249 个国家/地区 SVG 国旗**：接入 MIT 许可、零传递依赖的 `country-flag-icons@1.6.22`（`country-flag-icons/string/3x2`），消除 `GM`、`GN`、`GP`、`GQ`、`GS` 等 170 个地区的灰色地球占位回退；异常输入（空值、未知代码及原型/模块键）安全回退至 3:2 地球图标。
+- **比例与视觉细节优化**：保留每面旗帜原始 `viewBox` 并统一为标准 3:2 尺寸（`18px × 12px`），补充暗色模式边框与背景对比度，调整下拉框左侧内边距（`40px` → `42px`）以保持图标与文字间距一致。
+- **清理遗留资源与声明**：移除不再使用的旧版 `TwemojiCountryFlags.woff2` 及遗留 SVG/声明文件，清除 `DropdownField.vue` 中失效字体引用，并将 `THIRD_PARTY_NOTICES.md` 更新为 `country-flag-icons`（MIT License）。
+- **测试覆盖**：新增 `CountryFlag.test.ts` 校验全部 249 个代码无回退、无 `style`/`id`/`url(#...)`/`<script>`/`<text>`（兼容 CSP 与无 DOM ID 冲突）及异常键安全回退；强化 `web/e2e/smoke.mjs` 断言全部 249 项均无回退且 `GM`/`GN`/`GP`/`GQ`/`GS` 渲染内联 SVG。
+
 ## [v2.0.0] - 2027-01-02
 
 ### 重大升级与全新界面（Major UI Overhaul）

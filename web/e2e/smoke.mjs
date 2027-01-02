@@ -773,8 +773,15 @@ try {
   assert.equal(await countryFlag.locator("svg").count(), 1);
   await settingsModal.locator(".country-setting .dropdown-trigger").click();
   const optionFlags = settingsModal.locator(".dropdown-menu .country-flag");
-  assert.ok(await optionFlags.count() > 100, "country dropdown options should render CountryFlag components");
+  assert.equal(await optionFlags.count(), 249, "country dropdown options should render all 249 ISO flags");
+  assert.equal(await settingsModal.locator(".dropdown-menu .country-flag[data-flag-fallback='true']").count(), 0, "no ISO country option should fall back to unknown globe icon");
   assert.equal(await settingsModal.locator(".dropdown-menu .country-flag").first().textContent(), "", "country option flags must not show letter codes");
+  for (const code of ["GM", "GN", "GP", "GQ", "GS"]) {
+    const sampleFlag = settingsModal.locator(`.dropdown-menu .dropdown-option[data-value='${code}'] .country-flag`);
+    assert.equal(await sampleFlag.count(), 1, `country option ${code} should render a CountryFlag`);
+    assert.equal(await sampleFlag.locator("svg").count(), 1, `country option ${code} should render an inline SVG flag`);
+    assert.equal(await sampleFlag.getAttribute("data-flag-fallback"), null, `country option ${code} must not fall back to globe icon`);
+  }
   await settingsModal.locator(".settings-nav [data-category='traffic']").click();
   assert.ok((await settingsModal.locator("[data-pane='traffic']").textContent()).includes("原生出站 IP 策略"));
   await settingsModal.locator(".settings-nav [data-category='security']").click();

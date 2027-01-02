@@ -15,12 +15,10 @@ Release archives include the upstream sing-box license. J-UI invokes sing-box as
 
 发布包附带 sing-box 上游许可证。J-UI 将 sing-box 作为独立系统进程调用，不会将其重新许可为 MIT License。
 
-## Country flag font
+## Country flag icons
 
-- Project: <https://github.com/talkjs/country-flag-emoji-polyfill>
-- Font wrapper: MIT License
-- Emoji artwork: Twemoji, CC BY 4.0
-- Local notice: [web/src/assets/flags/LICENSE.md](web/src/assets/flags/LICENSE.md)
+- Project: <https://github.com/catamphetamine/country-flag-icons>
+- License: MIT License
 
 ## Package dependencies
 
