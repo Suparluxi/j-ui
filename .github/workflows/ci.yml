@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - run: npm test
+        working-directory: web
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - run: npm run test:e2e
+        working-directory: web
+      - run: go test ./...
+      - run: go vet ./...
+      - run: bash -n scripts/*.sh
+      - name: Validate generated configs with sing-box 1.14.6
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          archive="sing-box-1.14.6-linux-amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.6/${archive}" \
+            -o "/tmp/${archive}"
+          echo "273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b  /tmp/${archive}" |
+            sha256sum --check --status
+          tar -xzf "/tmp/${archive}" -C /tmp
+          SINGBOX_TEST_BINARY="/tmp/sing-box-1.14.6-linux-amd64/sing-box" \
+            go test ./internal/engine/singbox ./internal/subscription
+      - name: Validate subscriptions with Mihomo 1.19.29
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          archive="/tmp/mihomo-linux-amd64-v1.19.29.gz"
+          curl -fsSL \
+            "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/mihomo-linux-amd64-v1.19.29.gz" \
+            -o "$archive"
+          echo "60de76a35a6cbf7b4fa4a20f5c257c24345d1d635ab1aa3877022a1997ef413c  ${archive}" |
+            sha256sum --check --status
+          gzip -dc "$archive" > /tmp/mihomo
+          chmod 0755 /tmp/mihomo
+          MIHOMO_TEST_BINARY=/tmp/mihomo go test ./internal/subscription
