@@ -24,6 +24,10 @@
 - SQLite schema 迁移至 **v12**，新增 `remote_servers` 与 `service_monitors` 表；告警配置经加密存放在 `system_settings`（无需额外建表）；备份/恢复校验上限同步升至 v12。
 - 支持从 `v1.2.0` 平滑升级，原有节点、订阅 Token 与历史流量累计自动保留。
 
+### 发版与实测验证
+- **`v2.0.0` Release 已发布**：包含 `j-ui` 与 `j-ui-agent` 的 `linux/amd64` / `linux/arm64` 归档及一键安装脚本，完整通过 GitHub Actions 前端构建/单测/Playwright E2E、Go 单测、`sing-box 1.14.6` 与 `Mihomo 1.19.29` 配置校验及 `arm64` 冒烟校验。
+- **双机生产环境实测**：在一台 1C 512M 低配主控机上由 `v1.2.0` 原地平滑升级至 `v2.0.0`（耗时约 11s，原有节点与同机服务保持在线，主控 `j-ui` 常驻内存约 **14.3 MB**），并在远程 Linux 被控机部署 `j-ui-agent 2.0.0`（单向出站 HTTPS 每 15s 稳定上报，systemd cgroup 实测内存约 **5.6 MB**，上限 `32 MB`），面板实时展示在线状态、系统资源与流量。
+
 ## [v1.2.0] - 2026-12-30
 
 ### 重大变更

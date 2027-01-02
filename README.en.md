@@ -65,8 +65,10 @@ J-UI configures a fixed-domain Cloudflare Tunnel instead of volatile temporary U
 
 | Component | Role | Typical RSS | Network Direction | Isolation |
 | --- | --- | --- | --- | --- |
-| **Hub (`j-ui` + `sing-box 1.14.6`)** | Web console, subscriptions, proxy core, SQLite state & probe scheduler | Low (runs comfortably on 1 vCPU / 512 MB) | Inbound panel HTTPS + node ports only | Cookie + CSRF, restricted file perms, atomic `sing-box check` rollback |
-| **Agent (`j-ui-agent`)** | Lightweight remote host metrics & `systemd` unit reporter | **~5–8 MB** (Go stdlib only) | **One-way outbound HTTPS** (no inbound port) | SHA-256 hashed Bearer token, systemd sandbox (`32M` cap / `10%` CPU) |
+| **Hub (`j-ui` + `sing-box 1.14.6`)** | Web console, subscriptions, proxy core, SQLite state & probe scheduler | **~14 MB measured** (runs comfortably on 1 vCPU / 512 MB) | Inbound panel HTTPS + node ports only | Cookie + CSRF, restricted file perms, atomic `sing-box check` rollback |
+| **Agent (`j-ui-agent`)** | Lightweight remote host metrics & `systemd` unit reporter | **~5.6 MB cgroup measured** (Go stdlib only) | **One-way outbound HTTPS** (no inbound port) | SHA-256 hashed Bearer token, systemd sandbox (`32M` cap / `10%` CPU) |
+
+> **`v2.0.0` two-VPS production verification**: Upgraded in place from `v1.2.0` to `v2.0.0` on a `1 vCPU / 512 MB` hub (~11s, existing nodes and co-located services stayed online, `j-ui` RSS **~14.3 MB**). A remote Linux host running `j-ui-agent 2.0.0` reports every 15s over one-way outbound HTTPS at **~5.6 MB** systemd cgroup memory (`32 MB` cap), showing live green status, metrics, and traffic on the dashboard.
 
 ### Intentional Non-Goals
 
