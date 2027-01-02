@@ -3,9 +3,14 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1034,6 +1039,319 @@ func TestV12SettingsEndpoints(t *testing.T) {
 	}
 }
 
+func TestFleetAgentReportAndManagementAPI(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Config{
+		ListenAddress: "127.0.0.1:8080",
+		DataDir:       filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "config"),
+		DatabasePath:  filepath.Join(root, "data", "j-ui.db"),
+		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
+		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
+		SessionTTL:    time.Hour, MockEngine: true,
+	}
+	app, err := application.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
+
+	health := performJSON(handler, http.MethodGet, "/api/v1/health", nil, "", "")
+	if health.Code != http.StatusOK || !bytes.Contains(health.Body.Bytes(), []byte(`"version":"2.0.0"`)) {
+		t.Fatalf("health = %d %s", health.Code, health.Body.String())
+	}
+	unauthorizedOverview := performJSON(handler, http.MethodGet, "/api/v1/fleet/overview", nil, "", "")
+	assertAPIError(t, unauthorizedOverview, http.StatusUnauthorized, "unauthenticated")
+
+	login := performJSON(handler, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin", "password": app.Credentials.Password,
+	}, "", "")
+	if login.Code != http.StatusOK {
+		t.Fatalf("login status = %d body=%s", login.Code, login.Body.String())
+	}
+	cookie := login.Result().Cookies()[0]
+	var session struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(login.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+
+	// 写操作必须同时通过 Cookie 会话与 CSRF 校验。
+	missingCSRF := performJSON(handler, http.MethodPost, "/api/v1/fleet/servers", map[string]any{
+		"name": "edge-tokyo",
+	}, cookie.String(), "")
+	assertAPIError(t, missingCSRF, http.StatusForbidden, "csrf_rejected")
+	invalidID := performJSON(handler, http.MethodPut, "/api/v1/fleet/servers/not-a-number", map[string]any{
+		"name": "x",
+	}, cookie.String(), session.CSRFToken)
+	assertAPIError(t, invalidID, http.StatusBadRequest, "invalid_id")
+
+	createServer := performJSON(handler, http.MethodPost, "/api/v1/fleet/servers", map[string]any{
+		"name": "edge-tokyo", "role": "Web Edge", "countryCode": "AU", "host": "203.0.113.10",
+		"billingMode": "bidirectional", "resetDay": 1, "quotaBytes": uint64(3072) << 30,
+		"expiresAt": "2027-06-30", "notes": "Free Plan",
+	}, cookie.String(), session.CSRFToken)
+	if createServer.Code != http.StatusCreated {
+		t.Fatalf("create fleet server = %d %s", createServer.Code, createServer.Body.String())
+	}
+	var created struct {
+		Server struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+		} `json:"server"`
+		AgentToken     string `json:"agentToken"`
+		InstallCommand string `json:"installCommand"`
+	}
+	if err := json.NewDecoder(createServer.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Server.ID == 0 || created.AgentToken == "" ||
+		!strings.Contains(created.InstallCommand, "j-ui-agent-install.sh") ||
+		!strings.Contains(created.InstallCommand, "--token "+created.AgentToken) {
+		t.Fatalf("create fleet server response = %s", createServer.Body.String())
+	}
+	if bytes.Contains(createServer.Body.Bytes(), []byte("tokenHash")) {
+		t.Fatal("create fleet server leaked token hash")
+	}
+	serverID := created.Server.ID
+	token := created.AgentToken
+
+	invalidMonitor := performJSON(handler, http.MethodPost, "/api/v1/fleet/monitors", map[string]any{
+		"serverId": serverID, "name": "bad", "kind": "systemd", "target": "foo;rm -rf /",
+		"expectedStatus": 0, "intervalSec": 60, "timeoutSec": 8, "enabled": true,
+	}, cookie.String(), session.CSRFToken)
+	assertAPIError(t, invalidMonitor, http.StatusBadRequest, "validation_failed")
+
+	createMonitor := performJSON(handler, http.MethodPost, "/api/v1/fleet/monitors", map[string]any{
+		"serverId": serverID, "name": "TG 机器人", "kind": "systemd", "target": "tg-bot.service",
+		"expectedStatus": 0, "intervalSec": 60, "timeoutSec": 8, "enabled": true,
+	}, cookie.String(), session.CSRFToken)
+	if createMonitor.Code != http.StatusCreated {
+		t.Fatalf("create fleet monitor = %d %s", createMonitor.Code, createMonitor.Body.String())
+	}
+	var monitor struct {
+		ID         int64  `json:"id"`
+		LastStatus string `json:"lastStatus"`
+	}
+	if err := json.NewDecoder(createMonitor.Body).Decode(&monitor); err != nil {
+		t.Fatal(err)
+	}
+	if monitor.ID == 0 || monitor.LastStatus != "unknown" {
+		t.Fatalf("created monitor = %#v", monitor)
+	}
+
+	// Agent 上报：无效 Token 401；有效 Token 返回 watchUnits；同 IP+Token 每 5 秒限 2 次。
+	invalidToken := performAgentReport(handler, "198.51.100.1", "not-a-valid-token", map[string]any{"hostname": "x"})
+	assertAPIError(t, invalidToken, http.StatusUnauthorized, "unauthorized")
+	reportBody := map[string]any{
+		"hostname": "edge-tokyo", "os": "Ubuntu 24.04", "arch": "arm64", "kernel": "6.8.0",
+		"uptimeSeconds": 86400, "agentVersion": "2.0.0", "cpuPercent": 12.5, "load": []float64{0.1, 0.2, 0.3},
+		"memory":       map[string]any{"usedBytes": 500, "totalBytes": 2000, "percent": 25},
+		"disk":         map[string]any{"usedBytes": 1000, "totalBytes": 4000, "percent": 25},
+		"network":      map[string]any{"interface": "ens5", "rxBytes": 1000, "txBytes": 300, "rxBytesPerSecond": 10, "txBytesPerSecond": 5},
+		"systemdUnits": map[string]string{"tg-bot.service": "active"},
+	}
+	firstReport := performAgentReport(handler, "198.51.100.2", token, reportBody)
+	if firstReport.Code != http.StatusOK ||
+		!bytes.Contains(firstReport.Body.Bytes(), []byte(`"watchUnits":["tg-bot.service"]`)) ||
+		!bytes.Contains(firstReport.Body.Bytes(), []byte(`"nextIntervalSec":15`)) {
+		t.Fatalf("agent report = %d %s", firstReport.Code, firstReport.Body.String())
+	}
+	secondReport := performAgentReport(handler, "198.51.100.2", token, reportBody)
+	if secondReport.Code != http.StatusOK {
+		t.Fatalf("second agent report = %d %s", secondReport.Code, secondReport.Body.String())
+	}
+	thirdReport := performAgentReport(handler, "198.51.100.2", token, reportBody)
+	assertAPIError(t, thirdReport, http.StatusTooManyRequests, "rate_limited")
+
+	overview := performJSON(handler, http.MethodGet, "/api/v1/fleet/overview", nil, cookie.String(), "")
+	if overview.Code != http.StatusOK ||
+		!bytes.Contains(overview.Body.Bytes(), []byte(`"name":"edge-tokyo"`)) ||
+		!bytes.Contains(overview.Body.Bytes(), []byte(`"state":"online"`)) ||
+		!bytes.Contains(overview.Body.Bytes(), []byte(`"cycleUsedBytes":1300`)) ||
+		!bytes.Contains(overview.Body.Bytes(), []byte(`"serverName":"edge-tokyo"`)) {
+		t.Fatalf("fleet overview = %d %s", overview.Code, overview.Body.String())
+	}
+	if bytes.Contains(overview.Body.Bytes(), []byte(token)) || bytes.Contains(overview.Body.Bytes(), []byte("tokenHash")) {
+		t.Fatal("fleet overview leaked agent token material")
+	}
+
+	updateServer := performJSON(handler, http.MethodPut, fmt.Sprintf("/api/v1/fleet/servers/%d", serverID), map[string]any{
+		"name": "Tokyo Edge", "role": "Web Edge", "countryCode": "AU", "host": "203.0.113.10",
+		"billingMode": "bidirectional", "resetDay": 1, "quotaBytes": uint64(3072) << 30,
+		"expiresAt": "2027-06-30", "notes": "calibrated", "calibratedUsedBytes": uint64(5000),
+	}, cookie.String(), session.CSRFToken)
+	if updateServer.Code != http.StatusOK || !bytes.Contains(updateServer.Body.Bytes(), []byte(`"name":"Tokyo Edge"`)) {
+		t.Fatalf("update fleet server = %d %s", updateServer.Code, updateServer.Body.String())
+	}
+	overview = performJSON(handler, http.MethodGet, "/api/v1/fleet/overview", nil, cookie.String(), "")
+	if !bytes.Contains(overview.Body.Bytes(), []byte(`"cycleUsedBytes":5000`)) {
+		t.Fatalf("calibration not reflected in overview: %s", overview.Body.String())
+	}
+
+	updateMonitor := performJSON(handler, http.MethodPut, fmt.Sprintf("/api/v1/fleet/monitors/%d", monitor.ID), map[string]any{
+		"serverId": serverID, "name": "TG Bot", "kind": "systemd", "target": "tg-bot.service",
+		"expectedStatus": 0, "intervalSec": 120, "timeoutSec": 10, "enabled": true,
+	}, cookie.String(), session.CSRFToken)
+	if updateMonitor.Code != http.StatusOK || !bytes.Contains(updateMonitor.Body.Bytes(), []byte(`"name":"TG Bot"`)) {
+		t.Fatalf("update fleet monitor = %d %s", updateMonitor.Code, updateMonitor.Body.String())
+	}
+	checkMonitor := performJSON(handler, http.MethodPost, fmt.Sprintf("/api/v1/fleet/monitors/%d/check", monitor.ID),
+		nil, cookie.String(), session.CSRFToken)
+	if checkMonitor.Code != http.StatusOK || !bytes.Contains(checkMonitor.Body.Bytes(), []byte(`"lastStatus":"up"`)) {
+		t.Fatalf("manual check monitor = %d %s", checkMonitor.Code, checkMonitor.Body.String())
+	}
+
+	// 重置 Token 后旧 Token 立即失效（换来源 IP 避免触发限流），新 Token 可上报。
+	rotate := performJSON(handler, http.MethodPost, fmt.Sprintf("/api/v1/fleet/servers/%d/rotate-token", serverID),
+		nil, cookie.String(), session.CSRFToken)
+	if rotate.Code != http.StatusOK {
+		t.Fatalf("rotate token = %d %s", rotate.Code, rotate.Body.String())
+	}
+	var rotated struct {
+		AgentToken     string `json:"agentToken"`
+		InstallCommand string `json:"installCommand"`
+	}
+	if err := json.NewDecoder(rotate.Body).Decode(&rotated); err != nil {
+		t.Fatal(err)
+	}
+	if rotated.AgentToken == "" || rotated.AgentToken == token || !strings.Contains(rotated.InstallCommand, rotated.AgentToken) {
+		t.Fatalf("rotated token response = %s", rotate.Body.String())
+	}
+	oldToken := performAgentReport(handler, "198.51.100.3", token, reportBody)
+	assertAPIError(t, oldToken, http.StatusUnauthorized, "unauthorized")
+	newToken := performAgentReport(handler, "198.51.100.3", rotated.AgentToken, reportBody)
+	if newToken.Code != http.StatusOK {
+		t.Fatalf("new token report = %d %s", newToken.Code, newToken.Body.String())
+	}
+
+	// 删除服务器级联删除其业务监控。
+	deleteMonitor := performJSON(handler, http.MethodDelete, fmt.Sprintf("/api/v1/fleet/monitors/%d", monitor.ID),
+		nil, cookie.String(), session.CSRFToken)
+	if deleteMonitor.Code != http.StatusNoContent {
+		t.Fatalf("delete monitor = %d %s", deleteMonitor.Code, deleteMonitor.Body.String())
+	}
+	localMonitor := performJSON(handler, http.MethodPost, "/api/v1/fleet/monitors", map[string]any{
+		"serverId": 0, "name": "Miniflux", "kind": "systemd", "target": "miniflux.service",
+		"expectedStatus": 0, "intervalSec": 60, "timeoutSec": 8, "enabled": true,
+	}, cookie.String(), session.CSRFToken)
+	if localMonitor.Code != http.StatusCreated {
+		t.Fatalf("create local monitor = %d %s", localMonitor.Code, localMonitor.Body.String())
+	}
+	var local struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(localMonitor.Body).Decode(&local); err != nil {
+		t.Fatal(err)
+	}
+	checkedLocal := performJSON(handler, http.MethodPost, fmt.Sprintf("/api/v1/fleet/monitors/%d/check", local.ID),
+		nil, cookie.String(), session.CSRFToken)
+	if checkedLocal.Code != http.StatusOK || !bytes.Contains(checkedLocal.Body.Bytes(), []byte(`"lastStatus":"up"`)) {
+		t.Fatalf("local systemd check = %d %s", checkedLocal.Code, checkedLocal.Body.String())
+	}
+	deleteServer := performJSON(handler, http.MethodDelete, fmt.Sprintf("/api/v1/fleet/servers/%d", serverID),
+		nil, cookie.String(), session.CSRFToken)
+	if deleteServer.Code != http.StatusNoContent {
+		t.Fatalf("delete fleet server = %d %s", deleteServer.Code, deleteServer.Body.String())
+	}
+	overview = performJSON(handler, http.MethodGet, "/api/v1/fleet/overview", nil, cookie.String(), "")
+	if bytes.Contains(overview.Body.Bytes(), []byte(`"name":"Tokyo Edge"`)) ||
+		!bytes.Contains(overview.Body.Bytes(), []byte(`"name":"Miniflux"`)) {
+		t.Fatalf("overview after cascade delete = %s", overview.Body.String())
+	}
+}
+
+func TestSubscriptionUserinfoHeader(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Config{
+		ListenAddress: "127.0.0.1:8080",
+		DataDir:       filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "config"),
+		DatabasePath:  filepath.Join(root, "data", "j-ui.db"),
+		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
+		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
+		SessionTTL:    time.Hour, MockEngine: true,
+	}
+	app, err := application.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
+	login := performJSON(handler, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin", "password": app.Credentials.Password,
+	}, "", "")
+	if login.Code != http.StatusOK {
+		t.Fatalf("login status = %d", login.Code)
+	}
+	cookie := login.Result().Cookies()[0]
+	var session struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(login.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Nodes.Create(context.Background(), nodeservice.CreateInput{
+		Name: "Reality", Protocol: "vless_reality", Listen: "127.0.0.1",
+		Port: availablePort(t), Enabled: false, ClientName: "primary",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putHost := performJSON(handler, http.MethodPut, "/api/v1/settings/public-host", map[string]any{
+		"publicHost": "198.51.100.10",
+	}, cookie.String(), session.CSRFToken)
+	if putHost.Code != http.StatusOK {
+		t.Fatalf("put public host = %d %s", putHost.Code, putHost.Body.String())
+	}
+	putTraffic := performJSON(handler, http.MethodPut, "/api/v1/settings/traffic", map[string]any{
+		"resetDay": 5, "billingMode": "bidirectional", "quotaBytes": uint64(1073741824000),
+	}, cookie.String(), session.CSRFToken)
+	if putTraffic.Code != http.StatusOK {
+		t.Fatalf("put traffic settings = %d %s", putTraffic.Code, putTraffic.Body.String())
+	}
+	info := performJSON(handler, http.MethodGet, "/api/v1/subscription", nil, cookie.String(), "")
+	if info.Code != http.StatusOK {
+		t.Fatalf("subscription info status = %d %s", info.Code, info.Body.String())
+	}
+	var paths struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(info.Body).Decode(&paths); err != nil {
+		t.Fatal(err)
+	}
+	rendered := performJSON(handler, http.MethodGet, "/sub/"+paths.Token+"?format=base64", nil, "", "")
+	if rendered.Code != http.StatusOK {
+		t.Fatalf("subscription status = %d body=%s", rendered.Code, rendered.Body.String())
+	}
+	header := rendered.Header().Get("Subscription-Userinfo")
+	for _, fragment := range []string{"upload=", "download=", "total=1073741824000", "expire="} {
+		if !strings.Contains(header, fragment) {
+			t.Fatalf("Subscription-Userinfo = %q, missing %q", header, fragment)
+		}
+	}
+	for _, part := range strings.Split(header, "; ") {
+		key, value, found := strings.Cut(part, "=")
+		if !found {
+			t.Fatalf("malformed Subscription-Userinfo part %q", part)
+		}
+		if _, err := strconv.ParseInt(value, 10, 64); err != nil {
+			t.Fatalf("non-numeric %s in Subscription-Userinfo: %q", key, part)
+		}
+	}
+}
+
+func performAgentReport(handler http.Handler, clientIP, token string, body any) *httptest.ResponseRecorder {
+	payload, _ := json.Marshal(body)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/agent/report", bytes.NewReader(payload))
+	request.RemoteAddr = "127.0.0.1:1234"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("X-Forwarded-For", clientIP)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response
+}
+
 func assertAPIError(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	if response.Code != status {
@@ -1084,4 +1402,249 @@ func availablePort(t *testing.T) int {
 	}
 	defer listener.Close()
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+func TestAlertSettingsAndTestAPI(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Config{
+		ListenAddress: "127.0.0.1:8080",
+		DataDir:       filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "config"),
+		DatabasePath:  filepath.Join(root, "data", "j-ui.db"),
+		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
+		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
+		SessionTTL:    time.Hour, MockEngine: true,
+	}
+	app, err := application.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
+
+	// Unauthenticated access denied
+	unauth := performJSON(handler, http.MethodGet, "/api/v1/settings/alerts", nil, "", "")
+	assertAPIError(t, unauth, http.StatusUnauthorized, "unauthenticated")
+
+	login := performJSON(handler, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin", "password": app.Credentials.Password,
+	}, "", "")
+	cookie := login.Result().Cookies()[0]
+	var session struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(login.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotBody []byte
+	var gotSig string
+	hookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		gotSig = r.Header.Get("X-JUI-Signature-256")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookServer.Close()
+
+	const botToken = "123456:NEVER_RETURN_THIS_TOKEN"
+	const whSecret = "whsec_NEVER_RETURN_THIS_SECRET"
+
+	saved := performJSON(handler, http.MethodPut, "/api/v1/settings/alerts", map[string]any{
+		"enabled":          true,
+		"cooldownMinutes":  10,
+		"telegramEnabled":  true,
+		"telegramBotToken": botToken,
+		"telegramChatId":   "12345",
+		"webhookEnabled":   true,
+		"webhookUrl":       hookServer.URL + "/hook",
+		"webhookSecret":    whSecret,
+		"events": map[string]bool{
+			"monitorDown": true, "certExpiring": true, "serverOffline": true, "trafficQuota": true, "outboundFailure": true,
+		},
+	}, cookie.String(), session.CSRFToken)
+	if saved.Code != http.StatusOK {
+		t.Fatalf("PUT alerts = %d %s", saved.Code, saved.Body.String())
+	}
+	if strings.Contains(saved.Body.String(), botToken) || strings.Contains(saved.Body.String(), whSecret) {
+		t.Fatalf("PUT alerts leaked secret: %s", saved.Body.String())
+	}
+
+	fetched := performJSON(handler, http.MethodGet, "/api/v1/settings/alerts", nil, cookie.String(), "")
+	if fetched.Code != http.StatusOK {
+		t.Fatalf("GET alerts = %d %s", fetched.Code, fetched.Body.String())
+	}
+	if strings.Contains(fetched.Body.String(), botToken) || strings.Contains(fetched.Body.String(), whSecret) {
+		t.Fatalf("GET alerts leaked secret: %s", fetched.Body.String())
+	}
+	var view model.AlertSettingsView
+	if err := json.NewDecoder(fetched.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if !view.Enabled || !view.HasBotToken || !view.HasWebhookSecret {
+		t.Fatalf("unexpected alert view: %#v", view)
+	}
+
+	// Retain secrets when omitted
+	retained := performJSON(handler, http.MethodPut, "/api/v1/settings/alerts", map[string]any{
+		"enabled":         true,
+		"cooldownMinutes": 20,
+		"telegramEnabled": true,
+		"telegramChatId":  "12345",
+		"webhookEnabled":  true,
+		"webhookUrl":      hookServer.URL + "/hook",
+		"events":          view.Events,
+	}, cookie.String(), session.CSRFToken)
+	if retained.Code != http.StatusOK {
+		t.Fatalf("PUT retain alerts = %d %s", retained.Code, retained.Body.String())
+	}
+	var retainedView model.AlertSettingsView
+	if err := json.NewDecoder(retained.Body).Decode(&retainedView); err != nil {
+		t.Fatal(err)
+	}
+	if !retainedView.HasBotToken || !retainedView.HasWebhookSecret || retainedView.CooldownMinutes != 20 {
+		t.Fatalf("secrets were not retained: %#v", retainedView)
+	}
+
+	// Test webhook delivery with HMAC signature
+	tested := performJSON(handler, http.MethodPost, "/api/v1/settings/alerts/test", map[string]any{
+		"channel": "webhook",
+	}, cookie.String(), session.CSRFToken)
+	if tested.Code != http.StatusOK {
+		t.Fatalf("POST alerts/test = %d %s", tested.Code, tested.Body.String())
+	}
+	mac := hmac.New(sha256.New, []byte(whSecret))
+	_, _ = mac.Write(gotBody)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if gotSig != wantSig {
+		t.Fatalf("webhook signature = %q, want %q", gotSig, wantSig)
+	}
+
+	// Clear secrets
+	cleared := performJSON(handler, http.MethodPut, "/api/v1/settings/alerts", map[string]any{
+		"enabled": false, "cooldownMinutes": 10, "clearBotToken": true, "clearWebhookSecret": true, "events": view.Events,
+	}, cookie.String(), session.CSRFToken)
+	if cleared.Code != http.StatusOK {
+		t.Fatalf("PUT clear alerts = %d %s", cleared.Code, cleared.Body.String())
+	}
+	var clearedView model.AlertSettingsView
+	_ = json.NewDecoder(cleared.Body).Decode(&clearedView)
+	if clearedView.HasBotToken || clearedView.HasWebhookSecret {
+		t.Fatalf("expected secrets cleared: %#v", clearedView)
+	}
+}
+
+func TestUniversalSubscriptionUAAdaptation(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Config{
+		ListenAddress: "127.0.0.1:8080",
+		DataDir:       filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "config"),
+		DatabasePath:  filepath.Join(root, "data", "j-ui.db"),
+		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
+		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
+		SessionTTL:    time.Hour, MockEngine: true,
+	}
+	app, err := application.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
+
+	login := performJSON(handler, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin", "password": app.Credentials.Password,
+	}, "", "")
+	cookie := login.Result().Cookies()[0]
+	var session struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	_ = json.NewDecoder(login.Body).Decode(&session)
+
+	performJSON(handler, http.MethodPut, "/api/v1/settings/public-host", map[string]any{"publicHost": "example.com"}, cookie.String(), session.CSRFToken)
+	performJSON(handler, http.MethodPut, "/api/v1/settings/server-name", map[string]any{"serverName": "SG-Hub"}, cookie.String(), session.CSRFToken)
+	created := performJSON(handler, http.MethodPost, "/api/v1/nodes", map[string]any{
+		"name": "Reality-1", "protocol": model.ProtocolVLESSReality, "listen": "0.0.0.0", "port": 8881, "enabled": true,
+	}, cookie.String(), session.CSRFToken)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create node = %d %s", created.Code, created.Body.String())
+	}
+
+	subInfoResp := performJSON(handler, http.MethodGet, "/api/v1/subscription", nil, cookie.String(), "")
+	var subInfo map[string]string
+	_ = json.NewDecoder(subInfoResp.Body).Decode(&subInfo)
+	if subInfo["autoPath"] != "/sub/"+subInfo["token"] {
+		t.Fatalf("autoPath = %q, want /sub/%s", subInfo["autoPath"], subInfo["token"])
+	}
+
+	getWithUA := func(path, ua, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Clash UA -> YAML + Vary + Profile-Title
+	clash := getWithUA(subInfo["autoPath"], "clash-verge/v2.0.3", "*/*")
+	if clash.Code != http.StatusOK || clash.Header().Get("Content-Type") != "application/yaml; charset=utf-8" {
+		t.Fatalf("clash UA: status=%d ct=%q", clash.Code, clash.Header().Get("Content-Type"))
+	}
+	wantTitle := "base64:" + base64.StdEncoding.EncodeToString([]byte("SG-Hub"))
+	if clash.Header().Get("Profile-Title") != wantTitle {
+		t.Fatalf("Profile-Title = %q, want %q", clash.Header().Get("Profile-Title"), wantTitle)
+	}
+	if len(clash.Header().Values("Vary")) == 0 {
+		t.Fatal("expected Vary header on auto subscription")
+	}
+
+	// sing-box UA -> JSON
+	sb := getWithUA(subInfo["autoPath"], "SFA/1.11.0 (sing-box 1.11.0)", "*/*")
+	if sb.Code != http.StatusOK || sb.Header().Get("Content-Type") != "application/json; charset=utf-8" {
+		t.Fatalf("sing-box UA: status=%d ct=%q", sb.Code, sb.Header().Get("Content-Type"))
+	}
+
+	// Shadowrocket & v2rayN UAs -> text/plain base64
+	for _, ua := range []string{"Shadowrocket/2390", "v2rayN/7.10", ""} {
+		rec := getWithUA(subInfo["autoPath"], ua, "")
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+			t.Fatalf("UA %q: status=%d ct=%q", ua, rec.Code, rec.Header().Get("Content-Type"))
+		}
+		if _, err := base64.StdEncoding.DecodeString(rec.Body.String()); err != nil {
+			t.Fatalf("UA %q: body not valid base64: %v", ua, err)
+		}
+	}
+
+	// Browser UA + text/html -> status page with CSP nonce and no attachment header
+	html := getWithUA(subInfo["autoPath"], "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", "text/html,application/xhtml+xml")
+	if html.Code != http.StatusOK || html.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("browser UA: status=%d ct=%q", html.Code, html.Header().Get("Content-Type"))
+	}
+	if html.Header().Get("Content-Disposition") != "" {
+		t.Fatalf("browser HTML must not set Content-Disposition: %q", html.Header().Get("Content-Disposition"))
+	}
+	if !strings.Contains(html.Header().Get("Content-Security-Policy"), "nonce-") {
+		t.Fatalf("browser HTML missing nonce CSP: %q", html.Header().Get("Content-Security-Policy"))
+	}
+	if !strings.Contains(html.Body.String(), "SG-Hub") || strings.Contains(html.Body.String(), "private_key") || strings.Contains(html.Body.String(), app.Credentials.AdminPath) {
+		t.Fatalf("browser HTML content check failed")
+	}
+
+	// Browser HTML respects ui_language setting ("en").
+	setLang := performJSON(handler, http.MethodPut, "/api/v1/settings/language", map[string]string{"language": "en"}, cookie.String(), session.CSRFToken)
+	if setLang.Code != http.StatusOK {
+		t.Fatalf("set language = %d %s", setLang.Code, setLang.Body.String())
+	}
+	htmlEN := getWithUA(subInfo["autoPath"], "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", "text/html,application/xhtml+xml")
+	if htmlEN.Code != http.StatusOK || !strings.Contains(htmlEN.Body.String(), `<html lang="en">`) || !strings.Contains(htmlEN.Body.String(), "Monthly Traffic") {
+		t.Fatalf("browser HTML did not switch to English: status=%d", htmlEN.Code)
+	}
+
+	// Explicit ?format=clash overrides Browser UA
+	override := getWithUA(subInfo["autoPath"]+"?format=clash", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", "text/html")
+	if override.Code != http.StatusOK || override.Header().Get("Content-Type") != "application/yaml; charset=utf-8" {
+		t.Fatalf("explicit format override failed: status=%d ct=%q", override.Code, override.Header().Get("Content-Type"))
+	}
 }

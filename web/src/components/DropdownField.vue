@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import CountryFlag from "./CountryFlag.vue";
 
 type DropdownValue = string | number;
 interface DropdownOption {
@@ -10,6 +11,7 @@ interface DropdownOption {
   icon?: string;
   iconAlt?: string;
   iconText?: string;
+  flagCode?: string;
   searchText?: string;
 }
 
@@ -19,6 +21,7 @@ const props = withDefaults(defineProps<{
   theme: "light" | "dark";
   language?: "zh-CN" | "en";
   menuId: string;
+  inputId?: string;
   placeholder?: string;
   editable?: boolean;
   searchable?: boolean;
@@ -26,8 +29,10 @@ const props = withDefaults(defineProps<{
   disabled?: boolean;
   menuNote?: string;
   triggerLabel?: string;
+  leadingFlag?: boolean;
   menuPlacement?: "top" | "bottom";
 }>(), {
+  inputId: "",
   placeholder: "请选择",
   editable: false,
   searchable: false,
@@ -35,6 +40,7 @@ const props = withDefaults(defineProps<{
   disabled: false,
   menuNote: "",
   triggerLabel: "选项",
+  leadingFlag: false,
   menuPlacement: "bottom"
 });
 
@@ -118,10 +124,12 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutsi
 </script>
 
 <template>
-  <div ref="root" class="dropdown-field" :class="[`theme-${theme}`, { disabled, 'has-icon': selectedOption?.icon || selectedOption?.iconText }]">
-    <img v-if="selectedOption?.icon" class="dropdown-selected-icon" :src="selectedOption.icon" :alt="selectedOption.iconAlt || ''">
+  <div ref="root" class="dropdown-field" :class="[`theme-${theme}`, { disabled, 'has-icon': selectedOption?.icon || selectedOption?.iconText, 'has-flag': selectedOption?.flagCode || leadingFlag }]">
+    <CountryFlag v-if="selectedOption?.flagCode || leadingFlag" class="dropdown-selected-flag" :code="selectedOption?.flagCode || ''" />
+    <img v-else-if="selectedOption?.icon" class="dropdown-selected-icon" :src="selectedOption.icon" :alt="selectedOption.iconAlt || ''">
     <span v-else-if="selectedOption?.iconText" class="dropdown-selected-icon dropdown-selected-icon-text" role="img" :aria-label="selectedOption.iconAlt || ''">{{ selectedOption.iconText }}</span>
     <input
+      :id="inputId || undefined"
       :value="displayValue"
       :placeholder="placeholder"
       :readonly="!editable && !searchable"
@@ -162,7 +170,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutsi
         :aria-selected="String(option.value) === String(modelValue)"
         @click="choose(option)"
       >
-        <span class="dropdown-option-copy"><img v-if="option.icon" :src="option.icon" :alt="option.iconAlt || ''"><span v-else-if="option.iconText" class="dropdown-option-icon-text" role="img" :aria-label="option.iconAlt || ''">{{ option.iconText }}</span><span>{{ option.label }}</span></span><small v-if="option.badge">{{ option.badge }}</small>
+        <span class="dropdown-option-copy"><CountryFlag v-if="option.flagCode" class="dropdown-option-flag" :code="option.flagCode" /><img v-else-if="option.icon" :src="option.icon" :alt="option.iconAlt || ''"><span v-else-if="option.iconText" class="dropdown-option-icon-text" role="img" :aria-label="option.iconAlt || ''">{{ option.iconText }}</span><span>{{ option.label }}</span></span><small v-if="option.badge">{{ option.badge }}</small>
       </button>
       <p v-if="searchable && !filteredOptions.length">{{ language === "en" ? "No matching country" : "未找到匹配的国家" }}</p>
       <p v-if="menuNote">{{ menuNote }}</p>
@@ -174,6 +182,9 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutsi
 .dropdown-field { position: relative; }
 .dropdown-field input { padding-right: 58px; }
 .dropdown-field.has-icon input { padding-left: 48px; }
+.dropdown-field.has-flag input { padding-left: 40px; }
+.dropdown-selected-flag { position: absolute; top: 50%; left: 14px; z-index: 2; transform: translateY(-50%); pointer-events: none; }
+.dropdown-option-flag { flex: 0 0 auto; }
 .dropdown-selected-icon {
   position: absolute; top: 50%; left: 14px; z-index: 2; width: 25px; height: 17px;
   border-radius: 3px; object-fit: cover; transform: translateY(-50%); pointer-events: none;

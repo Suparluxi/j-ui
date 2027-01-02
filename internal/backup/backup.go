@@ -444,7 +444,7 @@ func validateLogicalState(databasePath, keyPath string) error {
 	}
 	foreignKeyRows.Close()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 1 || version > 11 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 1 || version > 12 {
 		return fmt.Errorf("backup has unsupported schema version %d", version)
 	}
 	var adminID, adminCount int
@@ -652,6 +652,52 @@ func validateLogicalState(databasePath, keyPath string) error {
 		}
 		exitRows.Close()
 	}
+	if version >= 12 {
+		serverRows, err := db.Query(`SELECT token_hash, billing_mode, reset_day FROM remote_servers`)
+		if err != nil {
+			return err
+		}
+		for serverRows.Next() {
+			var tokenHash, billingMode string
+			var resetDay int
+			if err := serverRows.Scan(&tokenHash, &billingMode, &resetDay); err != nil {
+				serverRows.Close()
+				return err
+			}
+			if len(tokenHash) != 64 || !model.ValidTrafficBillingMode(billingMode) || resetDay < 1 || resetDay > 28 {
+				serverRows.Close()
+				return errors.New("backup contains an invalid remote server")
+			}
+		}
+		if err := serverRows.Err(); err != nil {
+			serverRows.Close()
+			return err
+		}
+		serverRows.Close()
+		monitorRows, err := db.Query(`SELECT server_id, kind, last_status FROM service_monitors`)
+		if err != nil {
+			return err
+		}
+		for monitorRows.Next() {
+			var serverID int64
+			var kind, lastStatus string
+			if err := monitorRows.Scan(&serverID, &kind, &lastStatus); err != nil {
+				monitorRows.Close()
+				return err
+			}
+			if serverID < 0 ||
+				(kind != model.MonitorKindHTTP && kind != model.MonitorKindTCP && kind != model.MonitorKindSystemd) ||
+				!validMonitorStatus(lastStatus) {
+				monitorRows.Close()
+				return errors.New("backup contains an invalid service monitor")
+			}
+		}
+		if err := monitorRows.Err(); err != nil {
+			monitorRows.Close()
+			return err
+		}
+		monitorRows.Close()
+	}
 	if version >= 6 {
 		configRows, err := db.Query(`SELECT config FROM config_versions`)
 		if err != nil {
@@ -681,6 +727,15 @@ func validateLogicalState(databasePath, keyPath string) error {
 func validVPNGateStatus(status string) bool {
 	switch status {
 	case "provisioning", "running", "swapping", "faulted", "expired":
+		return true
+	default:
+		return false
+	}
+}
+
+func validMonitorStatus(status string) bool {
+	switch status {
+	case model.MonitorStatusUp, model.MonitorStatusDown, model.MonitorStatusDegraded, model.MonitorStatusUnknown:
 		return true
 	default:
 		return false

@@ -4,8 +4,10 @@ import QrcodeVue from "qrcode.vue";
 import { download, request, setCSRF, type ApiError } from "./api";
 import CommonNodesModal from "./components/CommonNodesModal.vue";
 import DropdownField from "./components/DropdownField.vue";
+import CountryFlag from "./components/CountryFlag.vue";
 import NodeFormModal from "./components/NodeFormModal.vue";
 import LandingPanel from "./components/LandingPanel.vue";
+import type { FleetOverview, RemoteServerView, ServiceMonitorView } from "./fleet";
 
 interface Session { username: string; csrfToken: string; setupRequired: boolean; adminPath: string; defaultCredentials: boolean }
 interface NodePortSettings { startPort: number; nextPort: number }
@@ -35,20 +37,49 @@ interface OutboundRecord {
   country?: string; asn?: string; lastError?: string; lastCheckedAt?: string;
   managedKind: string;
 }
-type SubscriptionFormat = "base64" | "v2rayn" | "shadowrocket" | "clash" | "singbox";
+type SubscriptionFormat = "auto" | "base64" | "v2rayn" | "shadowrocket" | "clash" | "singbox";
 type ClashSubscriptionProfile = "split" | "global";
 type OutboundStrategy = "prefer_ipv4" | "ipv4_only" | "as_is";
 type TrafficBillingMode = "bidirectional" | "upload_only" | "max";
 type Language = "zh-CN" | "en";
+type ModalKey = "" | "qr" | "preview" | "settings" | "logs" | "server" | "monitor" | "install" | "calibrate" | "rulesBulk" | "residential";
+type RoutingTab = "rules" | "proxy" | "landing";
+type QuickSubscribeChoice = "auto" | "clash-split" | "clash-global" | "v2rayn" | "shadowrocket" | "singbox";
 
 interface SubscriptionInfo {
   token: string;
+  autoPath?: string;
   base64Path: string;
   v2rayNPath: string;
   shadowrocketPath: string;
   clashPath: string;
   clashGlobalPath?: string;
   singBoxPath: string;
+}
+interface AlertEventSettings {
+  monitorDown: boolean;
+  certExpiring: boolean;
+  serverOffline: boolean;
+  trafficQuota: boolean;
+  outboundFailure: boolean;
+}
+interface AlertSettingsView {
+  enabled: boolean;
+  cooldownMinutes: number;
+  telegramEnabled: boolean;
+  telegramChatId: string;
+  hasBotToken: boolean;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  hasWebhookSecret: boolean;
+  events: AlertEventSettings;
+  lastSentAt?: number;
+  lastError?: string;
+}
+interface AlertTestResult {
+  channel: string;
+  ok: boolean;
+  error?: string;
 }
 interface TrafficSettings {
   resetDay: number;
@@ -98,6 +129,7 @@ interface Status {
     outboundStrategy?: OutboundStrategy;
   };
   nodes: { total: number; enabled: number; faulted: number };
+  events?: { id: number; level: string; code: string; message: string; createdAt: string }[];
 }
 
 const BYTES_PER_GIB = 1024 * 1024 * 1024;
@@ -109,14 +141,32 @@ const session = ref<Session | null>(null);
 const error = ref("");
 const notice = ref("");
 const residentialError = ref("");
-const showSystemSettings = ref(false);
-const showTrafficModal = ref(false);
-const showLogs = ref(false);
-const showSubscriptionLinks = ref(false);
-const showSubscriptionQR = ref(false);
-const showSubscriptionRules = ref(false);
-const showClashPreview = ref(false);
-const qrSubscriptionFormat = ref<SubscriptionFormat>("base64");
+const activeModal = ref<ModalKey>("");
+const routingTab = ref<RoutingTab>("rules");
+const calibrateTarget = ref<string>("local");
+const showServerModal = ref(false);
+const editingServerId = ref<number | null>(null);
+const serverSaving = ref(false);
+const serverFormError = ref("");
+const serverForm = reactive({
+  name: "", role: "", countryCode: "", host: "", billingMode: "bidirectional",
+  resetDay: 1, quotaGB: 0, expiresAt: "", notes: "", calibratedUsedGB: ""
+});
+const issuedCommands = reactive<Record<number, string>>({});
+const showInstallModal = ref(false);
+const installInfo = ref<{ command: string; name: string } | null>(null);
+const installCopied = ref(false);
+let installCopyTimer: number | null = null;
+const showMonitorModal = ref(false);
+const editingMonitorId = ref<number | null>(null);
+const monitorSaving = ref(false);
+const monitorFormError = ref("");
+const monitorForm = reactive({
+  serverId: 0, name: "", kind: "http" as "http" | "tcp" | "systemd", target: "",
+  expectedStatus: 200, intervalSec: 60, timeoutSec: 8, enabled: true
+});
+const recheckingAll = ref(false);
+const qrSubscriptionFormat = ref<SubscriptionFormat>("auto");
 const clashSubscriptionProfile = ref<ClashSubscriptionProfile>("split");
 const login = reactive({ username: "", password: "" });
 const serverName = ref("");
@@ -158,6 +208,29 @@ const trafficForm = reactive({
 });
 const trafficError = ref("");
 const trafficSaving = ref(false);
+const alertSettings = ref<AlertSettingsView | null>(null);
+const alertForm = reactive({
+  enabled: false,
+  cooldownMinutes: 10,
+  telegramEnabled: false,
+  telegramBotToken: "",
+  clearBotToken: false,
+  telegramChatId: "",
+  webhookEnabled: false,
+  webhookUrl: "",
+  webhookSecret: "",
+  clearWebhookSecret: false,
+  events: {
+    monitorDown: true,
+    certExpiring: true,
+    serverOffline: true,
+    trafficQuota: true,
+    outboundFailure: true
+  } as AlertEventSettings
+});
+const alertError = ref("");
+const alertSaving = ref(false);
+const alertTesting = ref(false);
 const subscriptionRules = reactive<SubscriptionRules>({
   directDomains: [],
   proxyDomains: [],
@@ -176,12 +249,19 @@ const clashPreviewError = ref("");
 const clashPreviewCopied = ref(false);
 
 const status = ref<Status | null>(null);
+const fleetOverview = ref<FleetOverview | null>(null);
+const fleetServers = computed<RemoteServerView[]>(() => fleetOverview.value?.servers ?? []);
+const fleetMonitors = computed<ServiceMonitorView[]>(() => fleetOverview.value?.monitors ?? []);
 const systemInfo = ref<Record<string, string | boolean>>({});
 const subscription = ref<SubscriptionInfo | null>(null);
 const copiedSubscriptionFormat = ref<SubscriptionFormat | null>(null);
 const showNodeForm = ref(false);
 const showCommonNodes = ref(false);
-const showLanding = ref(false);
+const settingsCategory = ref<"basic" | "traffic" | "security" | "alerts" | "ops">("basic");
+const quickDomain = ref("");
+const landingEnabled = ref(false);
+const quickSubscribeChoice = ref<QuickSubscribeChoice>("auto");
+const checkingMonitorId = ref<number | null>(null);
 const commonNodesSubmitting = ref(false);
 const commonNodesError = ref("");
 const editingNodeId = ref<number | null>(null);
@@ -189,6 +269,9 @@ const nodeSubmitting = ref(false);
 const logs = ref("");
 const passwordForm = reactive({ currentPassword: "", newPassword: "" });
 const eventsConnected = ref(false);
+interface NetworkSample { down: number; up: number }
+const NETWORK_HISTORY_SIZE = 24;
+const networkHistory = ref<NetworkSample[]>([]);
 const eventsHealthKnown = ref(false);
 const publicAddressBlurred = ref(readAddressBlurPreference());
 const theme = ref<"light" | "dark">(readThemePreference());
@@ -230,10 +313,6 @@ const countryNamesZh: Record<string, string> = {
 };
 const isoCountryCodes = `AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW`.split(" ");
 
-function flagEmoji(code: string) {
-  return String.fromCodePoint(...Array.from(code, letter => 127397 + letter.charCodeAt(0)));
-}
-
 function displayDateTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString(language.value);
@@ -248,36 +327,30 @@ const countryOptions = computed(() => {
     return {
       value: code,
       label: `${code} · ${fullName}`,
-      iconText: flagEmoji(code),
-      iconAlt: flagEmoji(code),
+      flagCode: code,
       searchText: `${namesChinese.of(code) || ""} ${namesEnglish.of(code) || ""}`
     };
   });
 });
 
 const subscriptionProfiles = computed<Array<{
-  format: SubscriptionFormat; icon: string; label: string; description: string
+  format: SubscriptionFormat; label: string; description: string
 }>>(() => [
-  { format: "base64", icon: "🔗", label: tr("普通订阅", "Standard"), description: tr("包含所有可导出的节点订阅链接", "Contains all exportable node links") },
-  { format: "v2rayn", icon: "🪟", label: "v2rayN", description: tr("适用于 Windows 版 v2rayN", "For v2rayN on Windows") },
-  { format: "shadowrocket", icon: "🚀", label: "Shadowrocket", description: tr("适用于 iPhone、iPad 和 macOS", "For iPhone, iPad, and macOS") },
+  { format: "auto", label: tr("自动适配", "Auto"), description: tr("一条链接按客户端自动返回最佳格式", "One URL adapts automatically to each client") },
+  { format: "base64", label: tr("普通订阅", "Standard"), description: tr("包含所有可导出的节点订阅链接", "Contains all exportable node links") },
+  { format: "v2rayn", label: "v2rayN", description: tr("适用于 Windows 版 v2rayN", "For v2rayN on Windows") },
+  { format: "shadowrocket", label: "Shadowrocket", description: tr("适用于 iPhone、iPad 和 macOS", "For iPhone, iPad, and macOS") },
   {
     format: "clash",
-    icon: "🧷",
     label: "Clash",
     description: clashSubscriptionProfile.value === "global"
       ? tr("Mihomo / Clash 极简全局配置", "Mihomo / Clash minimal global YAML")
       : tr("Mihomo / FlClash 防 DNS 泄露分流配置", "Mihomo / FlClash anti-DNS-leak split YAML")
   },
-  { format: "singbox", icon: "📦", label: "sing-box", description: tr("sing-box JSON 配置", "sing-box JSON configuration") }
+  { format: "singbox", label: "sing-box", description: tr("sing-box JSON 配置", "sing-box JSON configuration") }
 ]);
 
 const countryCode = computed(() => String(systemInfo.value.countryCode || "").toUpperCase());
-const countryFlag = computed(() => {
-  const code = countryCode.value;
-  if (!/^[A-Z]{2}$/.test(code)) return "🌐";
-  return flagEmoji(code);
-});
 
 const publicAddresses = computed(() => {
   const configured = publicHost.value.trim().replace(/^\[|\]$/g, "");
@@ -326,6 +399,171 @@ const trafficUsageHeadline = computed(() => {
   if (cycleQuotaBytes.value > 0) return `${trafficQuotaPercent.value.toFixed(1)}%`;
   return bytes(cycleUsedBytes.value);
 });
+const trafficUsageLine = computed(() => {
+  if (cycleQuotaBytes.value > 0) return `${bytes(cycleUsedBytes.value)} / ${bytes(cycleQuotaBytes.value)}`;
+  return bytes(cycleUsedBytes.value);
+});
+const trafficBreakdownTitle = computed(() => {
+  const start = status.value?.network.cycleStart || "";
+  return `${tr("本月 (入 | 出)", "Monthly (In | Out)")}：${bytes(cycleRxBytes.value)} | ${bytes(cycleTxBytes.value)}${start ? ` · ${tr("周期起", "Since")} ${start}` : ""}`;
+});
+const allTimeTotalBytes = computed(() => {
+  const network = status.value?.network;
+  if (!network) return 0;
+  const rx = network.allTimeRxBytes ?? network.downloadTotalBytes ?? 0;
+  const tx = network.allTimeTxBytes ?? network.uploadTotalBytes ?? 0;
+  return rx + tx;
+});
+const ioRxPercent = computed(() => {
+  const total = cycleRxBytes.value + cycleTxBytes.value;
+  return total > 0 ? Math.min(100, (cycleRxBytes.value / total) * 100) : 0;
+});
+const ioTxPercent = computed(() => {
+  const total = cycleRxBytes.value + cycleTxBytes.value;
+  return total > 0 ? Math.min(100, (cycleTxBytes.value / total) * 100) : 0;
+});
+const networkTrend = computed(() => {
+  const firstSample = {
+    down: Math.max(0, Number(status.value?.network.downloadBytesPerSecond) || 0),
+    up: Math.max(0, Number(status.value?.network.uploadBytesPerSecond) || 0)
+  };
+  const raw = networkHistory.value.length ? networkHistory.value.slice(-NETWORK_HISTORY_SIZE) : [firstSample];
+  const series = raw.length >= NETWORK_HISTORY_SIZE
+    ? raw
+    : [...Array.from({ length: NETWORK_HISTORY_SIZE - raw.length }, () => raw[0]), ...raw];
+  const peak = Math.max(...series.map(point => Math.max(point.down, point.up)), 0);
+  const scale = Math.max(peak, 1);
+  const width = 360;
+  const height = 72;
+  const padLeft = 4;
+  const padRight = 4;
+  const padTop = 8;
+  const padBottom = 6;
+  const plotWidth = width - padLeft - padRight;
+  const plotHeight = height - padTop - padBottom;
+  const baseline = height - padBottom;
+  const toPoints = (key: "down" | "up") => series.map((point, index) => ({
+    x: padLeft + (plotWidth * index) / (series.length - 1),
+    y: baseline - (Math.max(0, point[key]) / scale) * plotHeight
+  }));
+  const downPoints = toPoints("down");
+  const upPoints = toPoints("up");
+  const linePath = (points: Array<{ x: number; y: number }>) => {
+    if (!points.length) return "";
+    let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    for (let index = 1; index < points.length; index++) {
+      const previous = points[index - 1];
+      const current = points[index];
+      const controlX = ((previous.x + current.x) / 2).toFixed(1);
+      d += ` C ${controlX} ${previous.y.toFixed(1)} ${controlX} ${current.y.toFixed(1)} ${current.x.toFixed(1)} ${current.y.toFixed(1)}`;
+    }
+    return d;
+  };
+  const downLine = linePath(downPoints);
+  const upLine = linePath(upPoints);
+  const first = downPoints[0];
+  const lastDown = downPoints[downPoints.length - 1];
+  const lastUp = upPoints[upPoints.length - 1];
+  const downArea = `${downLine} L ${lastDown.x.toFixed(1)} ${baseline} L ${first.x.toFixed(1)} ${baseline} Z`;
+  return { downLine, upLine, downArea, downLast: lastDown, upLast: lastUp, peak };
+});
+const fleetTotalDownloadRate = computed(() => (Number(status.value?.network.downloadBytesPerSecond) || 0) + fleetServers.value.reduce((sum, server) => sum + (Number(server.runtime?.rxBytesPerSecond) || 0), 0));
+const fleetTotalUploadRate = computed(() => (Number(status.value?.network.uploadBytesPerSecond) || 0) + fleetServers.value.reduce((sum, server) => sum + (Number(server.runtime?.txBytesPerSecond) || 0), 0));
+const fleetTotalUsedBytes = computed(() => cycleUsedBytes.value + fleetServers.value.reduce((sum, server) => sum + (Number(server.cycleUsedBytes) || 0), 0));
+const fleetTotalQuotaBytes = computed(() => cycleQuotaBytes.value + fleetServers.value.reduce((sum, server) => sum + (Number(server.quotaBytes) || 0), 0));
+const fleetNearestExpiryDays = computed<number | null>(() => {
+  const days = fleetServers.value
+    .map(server => server.daysUntilExpiry)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return days.length ? Math.min(...days) : null;
+});
+const coreVersionLabel = computed(() => {
+  const raw = String(status.value?.services.singBoxVersion || "").trim();
+  if (!raw || raw.toLowerCase() === "mock") return systemInfo.value.mockMode ? "mock" : "sing-box";
+  return `sing-box ${raw.startsWith("v") ? raw : `v${raw}`}`;
+});
+const outboundStrategyText = computed(() => outboundQuickOptions.value.find(option => option.value === outboundStrategy.value)?.label ?? outboundStrategy.value);
+interface ActivityRow { id: string; level: "info" | "warn" | "error"; message: string; time: string; title: string }
+const activityRows = computed<ActivityRow[]>(() => {
+  const rows: ActivityRow[] = [];
+  const events = Array.isArray(status.value?.events) ? status.value.events : [];
+  for (const event of events) {
+    if (rows.length >= 3) break;
+    const rawLevel = String(event.level || "info").toLowerCase();
+    const level: ActivityRow["level"] = rawLevel === "error" || rawLevel === "err" ? "error" : rawLevel === "warn" || rawLevel === "warning" ? "warn" : "info";
+    const message = String(event.message || event.code || "");
+    rows.push({ id: `event-${event.id}`, level, message, time: relativeTimeLabel(event.createdAt), title: event.createdAt ? `${message} · ${event.createdAt}` : message });
+  }
+  if (rows.length < 3) {
+    const serviceState = status.value?.services.singBox === "active" ? tr("运行中", "running") : String(status.value?.services.singBox || tr("未知", "unknown"));
+    const configVersion = status.value?.services.configVersion ?? 0;
+    const message = tr(`核心服务 · sing-box ${serviceState} · 配置 #${configVersion}`, `Core · sing-box ${serviceState} · config #${configVersion}`);
+    rows.push({ id: "fallback-core", level: status.value?.services.singBox === "active" ? "info" : "warn", message, time: tr("实时", "Live"), title: message });
+  }
+  if (rows.length < 3) {
+    const os = String(systemInfo.value.os || "Linux");
+    const arch = String(systemInfo.value.arch || "amd64");
+    const iface = status.value?.network.interface || "—";
+    const message = tr(`主机环境 · ${os} · ${arch} · 网卡 ${iface}`, `Host · ${os} · ${arch} · iface ${iface}`);
+    rows.push({ id: "fallback-host", level: "info", message, time: tr("实时", "Live"), title: message });
+  }
+  if (rows.length < 3) {
+    const message = tr(`出站策略 · ${outboundStrategyText.value}`, `Outbound · ${outboundStrategyText.value}`);
+    rows.push({ id: "fallback-outbound", level: "info", message, time: tr("实时", "Live"), title: message });
+  }
+  return rows;
+});
+const enabledNodeCount = computed(() => regularNodes.value.filter(node => node.enabled).length);
+const nodesFooterSummary = computed(() => {
+  if (!regularNodes.value.length) return tr("推荐部署 Reality + Hysteria2 双协议", "Recommended: Reality + Hysteria2");
+  const labels = Array.from(new Set(regularNodes.value.map(node => protocolLabel(node.protocol))));
+  return labels.join(" · ");
+});
+const nodesFooterMeta = computed(() => {
+  if (!regularNodes.value.length) return tr("0 个节点", "0 nodes");
+  if (regularNodes.value.length > 2) return tr(`共 ${regularNodes.value.length} 个 · 可滚动`, `${regularNodes.value.length} total · scroll`);
+  return tr("端口 ", "Ports ") + regularNodes.value.map(node => node.port).join(" / ");
+});
+const monitorsFooterSummary = computed(() => {
+  if (!fleetMonitors.value.length) return tr("支持 HTTP / TCP / systemd", "HTTP / TCP / systemd");
+  if (abnormalMonitors.value.length > 0) {
+    return tr(`共 ${fleetMonitors.value.length} 项 · ${abnormalMonitors.value.length} 项异常`, `${fleetMonitors.value.length} checks · ${abnormalMonitors.value.length} alert`);
+  }
+  return tr(`共 ${fleetMonitors.value.length} 项 · 全部正常`, `${fleetMonitors.value.length} checks · all healthy`);
+});
+const monitorsAverageLatency = computed<number | null>(() => {
+  const samples = fleetMonitors.value.filter(monitor => monitor.lastStatus === "up" && monitor.lastCheckedAt > 0 && monitor.lastLatencyMs > 0);
+  if (!samples.length) return null;
+  const total = samples.reduce((sum, monitor) => sum + monitor.lastLatencyMs, 0);
+  return Math.round(total / samples.length);
+});
+const sortedMonitors = computed(() => {
+  const rank = (status: string) => status === "down" ? 0 : status === "degraded" ? 1 : status === "unknown" ? 2 : 3;
+  return [...fleetMonitors.value].sort((left, right) => rank(left.lastStatus) - rank(right.lastStatus));
+});
+const remoteOnlineCount = computed(() => fleetServers.value.filter(server => server.online).length);
+const BUILTIN_DIRECT_DOMAINS = new Set([
+  "spaceship.com", "spaceship-cdn.com", "namecheap.com", "porkbun.com", "dynadot.com", "namesilo.com", "wise.com"
+]);
+const directCustomDomains = computed(() => subscriptionRules.directDomains.filter(domain => !BUILTIN_DIRECT_DOMAINS.has(domain)));
+const proxyCustomDomains = computed(() => [...subscriptionRules.proxyDomains]);
+const quickSubscribeOptions = computed<Array<{ value: QuickSubscribeChoice; label: string; title?: string }>>(() => [
+  { value: "auto", label: tr("自动", "Auto"), title: tr("一条链接按客户端自动适配", "Auto-detect client format") },
+  { value: "clash-split", label: "Clash" },
+  { value: "clash-global", label: tr("全局", "Global") },
+  { value: "shadowrocket", label: tr("小火箭", "Rocket"), title: "Shadowrocket" },
+  { value: "v2rayn", label: "v2rayN" },
+  { value: "singbox", label: "sing-box" }
+]);
+const primaryAddress = computed(() => publicAddresses.value[0]?.value ?? "");
+const upMonitorCount = computed(() => fleetMonitors.value.filter(monitor => monitor.lastStatus === "up").length);
+const abnormalMonitors = computed(() => fleetMonitors.value.filter(monitor => monitor.lastStatus === "down" || monitor.lastStatus === "degraded"));
+
+const outboundQuickOptions = computed<Array<{ value: OutboundStrategy; label: string }>>(() => [
+  { value: "prefer_ipv4", label: tr("优先 IPv4", "Prefer IPv4") },
+  { value: "ipv4_only", label: tr("仅 IPv4", "IPv4 Only") },
+  { value: "as_is", label: tr("双栈默认", "Dual-Stack") }
+]);
 
 let lastEventAt = 0;
 let eventSource: EventSource | null = null;
@@ -397,15 +635,529 @@ function togglePublicAddressVisibility() {
   }
 }
 
-function scrollToTop() {
-  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-  window.scrollTo({ top: 0, behavior: reducedMotion ? "auto" : "smooth" });
+function openModal(key: Exclude<ModalKey, "">) {
+  activeModal.value = key;
+}
+
+function closeModal() {
+  activeModal.value = "";
+}
+
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  if (showNodeForm.value) {
+    closeNodeForm();
+    return;
+  }
+  if (showCommonNodes.value) {
+    showCommonNodes.value = false;
+    return;
+  }
+  if (showServerModal.value) {
+    showServerModal.value = false;
+    return;
+  }
+  if (showMonitorModal.value) {
+    showMonitorModal.value = false;
+    return;
+  }
+  if (showInstallModal.value) {
+    showInstallModal.value = false;
+    return;
+  }
+  if (activeModal.value) closeModal();
+}
+
+function openPreviewModal() {
+  activeModal.value = "preview";
+  void loadClashPreview(clashSubscriptionProfile.value);
+}
+
+function openBulkRulesModal() {
+  rulesForm.directText = subscriptionRules.directDomains.join("\n");
+  rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
+  rulesForm.blockQuic = subscriptionRules.blockQuic;
+  openModal("rulesBulk");
+}
+
+async function setQuickOutboundStrategy(strategy: OutboundStrategy) {
+  if (outboundStrategy.value === strategy) return;
+  await act(async () => {
+    const result = await request<{ strategy: OutboundStrategy }>("/api/v1/settings/outbound-strategy", {
+      method: "PUT",
+      body: JSON.stringify({ strategy })
+    });
+    outboundStrategy.value = result.strategy;
+    outboundStrategyDraft.value = result.strategy;
+    await loadStatus().catch(() => undefined);
+    notice.value = tr("原生出站 IP 策略已生效", "Native outbound IP strategy applied");
+  });
+}
+
+async function addQuickDomain(kind: "direct" | "proxy") {
+  const domain = quickDomain.value.trim().toLowerCase();
+  if (!domain) {
+    notice.value = tr("请输入要添加的域名，例如 zhihu.com", "Enter a domain to add, e.g. zhihu.com");
+    return;
+  }
+  await act(async () => {
+    const directDomains = [...subscriptionRules.directDomains];
+    const proxyDomains = [...subscriptionRules.proxyDomains];
+    const target = kind === "direct" ? directDomains : proxyDomains;
+    if (!target.includes(domain)) target.push(domain);
+    const updated = await request<SubscriptionRules>("/api/v1/settings/subscription-rules", {
+      method: "PUT",
+      body: JSON.stringify({ directDomains, proxyDomains, blockQuic: subscriptionRules.blockQuic })
+    });
+    subscriptionRules.directDomains = updated.directDomains ?? [];
+    subscriptionRules.proxyDomains = updated.proxyDomains ?? [];
+    subscriptionRules.blockQuic = updated.blockQuic;
+    rulesForm.directText = subscriptionRules.directDomains.join("\n");
+    rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
+    rulesForm.blockQuic = subscriptionRules.blockQuic;
+    quickDomain.value = "";
+    notice.value = kind === "direct"
+      ? tr(`已添加直连域名：${domain}`, `Direct domain added: ${domain}`)
+      : tr(`已添加代理域名：${domain}`, `Proxy domain added: ${domain}`);
+  });
+}
+
+function fleetServerTraffic(server: RemoteServerView) {
+  if (server.quotaBytes > 0) return `${bytes(server.cycleUsedBytes)} / ${bytes(server.quotaBytes)}`;
+  return bytes(server.cycleUsedBytes);
+}
+
+function serverTrafficPercent(server: RemoteServerView) {
+  if (server.quotaBytes <= 0) return 0;
+  return Math.min(100, server.cycleUsedBytes / server.quotaBytes * 100);
+}
+
+function fleetServerExpiry(server: RemoteServerView) {
+  if (server.daysUntilExpiry !== undefined && server.daysUntilExpiry !== null) {
+    return server.daysUntilExpiry < 0
+      ? tr(`已过期 ${Math.abs(server.daysUntilExpiry)} 天`, `Expired ${Math.abs(server.daysUntilExpiry)}d`)
+      : tr(`剩 ${server.daysUntilExpiry} 天`, `${server.daysUntilExpiry}d left`);
+  }
+  return tr(`重置 ${server.resetDaysLeft} 天`, `Reset in ${server.resetDaysLeft}d`);
+}
+
+function monitorServerLabelFor(monitor: ServiceMonitorView) {
+  if (monitor.serverId === 0) return tr("本机", "Local");
+  return monitor.serverName || `#${monitor.serverId}`;
+}
+
+async function toggleQuicBlock() {
+  await act(async () => {
+    const updated = await request<SubscriptionRules>("/api/v1/settings/subscription-rules", {
+      method: "PUT",
+      body: JSON.stringify({
+        directDomains: subscriptionRules.directDomains,
+        proxyDomains: subscriptionRules.proxyDomains,
+        blockQuic: !subscriptionRules.blockQuic
+      })
+    });
+    subscriptionRules.blockQuic = updated.blockQuic;
+    rulesForm.blockQuic = updated.blockQuic;
+    notice.value = updated.blockQuic ? tr("已开启 QUIC 拦截", "QUIC blocking enabled") : tr("已关闭 QUIC 拦截", "QUIC blocking disabled");
+  });
+}
+
+function monitorKindTag(monitor: ServiceMonitorView) {
+  if (monitor.kind === "http") return monitor.target.startsWith("https://") ? "HTTPS" : "HTTP";
+  if (monitor.kind === "tcp") return "TCP";
+  return "systemd";
+}
+
+function monitorHomeStatus(monitor: ServiceMonitorView) {
+  if (monitor.lastStatus === "down") {
+    return monitor.lastError ? `${monitor.lastError}${monitor.lastCheckedAt ? ` · ${monitor.lastLatencyMs} ms` : ""}` : tr("异常", "Down");
+  }
+  if (monitor.lastStatus === "degraded") {
+    return monitor.lastError || tr("证书即将过期", "Certificate expiring");
+  }
+  const parts: string[] = [];
+  if (monitor.lastCheckedAt) parts.push(`${monitor.lastLatencyMs} ms`);
+  if (monitor.certDaysLeft >= 0) parts.push(tr(`证书剩 ${monitor.certDaysLeft} 天`, `cert ${monitor.certDaysLeft}d`));
+  return parts.length ? parts.join(" · ") : tr("未检测", "Unchecked");
+}
+
+function relativeTimeLabel(value: string) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return "";
+  const diff = Math.max(0, Date.now() - time);
+  if (diff < 60_000) return tr("刚刚", "now");
+  if (diff < 3_600_000) return tr(`${Math.floor(diff / 60_000)}分前`, `${Math.floor(diff / 60_000)}m ago`);
+  if (diff < 86_400_000) return tr(`${Math.floor(diff / 3_600_000)}小时前`, `${Math.floor(diff / 3_600_000)}h ago`);
+  return tr(`${Math.floor(diff / 86_400_000)}天前`, `${Math.floor(diff / 86_400_000)}d ago`);
+}
+
+function monitorRowStatus(monitor: ServiceMonitorView) {
+  if (monitor.lastStatus === "down") return tr("检测失败", "Check failed");
+  if (monitor.lastStatus === "degraded") return monitor.lastError || tr("证书即将过期", "Certificate expiring");
+  const parts: string[] = [];
+  if (monitor.lastCheckedAt) parts.push(`${monitor.lastLatencyMs} ms`);
+  if (monitor.certDaysLeft >= 0) parts.push(tr(`证 ${monitor.certDaysLeft}天`, `cert ${monitor.certDaysLeft}d`));
+  return parts.length ? parts.join(" · ") : tr("未检测", "Unchecked");
+}
+
+function outboundName(node: NodeRecord) {
+  return outbounds.value.find(item => item.id === node.outboundId)?.name ?? tr("VPS 原生", "Native VPS");
+}
+
+async function copyHomeClash() {
+  if (!subscription.value) return;
+  await act(async () => {
+    clashSubscriptionProfile.value = "split";
+    await writeClipboardText(subscriptionURL("clash"));
+    notice.value = tr("已复制 Clash 订阅链接", "Clash subscription link copied");
+  });
+}
+
+async function toggleIPv4Preference() {
+  await setQuickOutboundStrategy(outboundStrategy.value === "prefer_ipv4" ? "as_is" : "prefer_ipv4");
+}
+
+function monitorPillMetric(monitor: ServiceMonitorView) {
+  if (monitor.certDaysLeft >= 0) return tr(`证书 ${monitor.certDaysLeft} 天`, `Cert ${monitor.certDaysLeft}d`);
+  if (monitor.lastCheckedAt && monitor.lastLatencyMs > 0) return `${monitor.lastLatencyMs} ms`;
+  if (monitor.lastStatus === "down") return tr("异常", "Down");
+  if (monitor.lastStatus === "unknown") return tr("未检测", "Unchecked");
+  return `${monitor.lastLatencyMs} ms`;
+}
+
+function shortUptime(value = 0) {
+  const days = Math.floor(value / 86400);
+  const hours = Math.floor((value % 86400) / 3600);
+  return language.value === "en" ? `${days}d ${hours}h` : `${days}天 ${hours}小时`;
+}
+
+async function loadLandingSummary() {
+  try {
+    const landing = await request<{ enabled: boolean }>("/api/v1/landing");
+    landingEnabled.value = Boolean(landing.enabled);
+  } catch {
+    landingEnabled.value = false;
+  }
+}
+
+async function removeQuickDomain(kind: "direct" | "proxy", domain: string) {
+  await act(async () => {
+    const directDomains = kind === "direct"
+      ? subscriptionRules.directDomains.filter(item => item !== domain)
+      : [...subscriptionRules.directDomains];
+    const proxyDomains = kind === "proxy"
+      ? subscriptionRules.proxyDomains.filter(item => item !== domain)
+      : [...subscriptionRules.proxyDomains];
+    const updated = await request<SubscriptionRules>("/api/v1/settings/subscription-rules", {
+      method: "PUT",
+      body: JSON.stringify({ directDomains, proxyDomains, blockQuic: subscriptionRules.blockQuic })
+    });
+    subscriptionRules.directDomains = updated.directDomains ?? [];
+    subscriptionRules.proxyDomains = updated.proxyDomains ?? [];
+    subscriptionRules.blockQuic = updated.blockQuic;
+    rulesForm.directText = subscriptionRules.directDomains.join("\n");
+    rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
+    notice.value = tr(`已删除域名：${domain}`, `Domain removed: ${domain}`);
+  });
+}
+
+function selectQuickSubscribe(choice: QuickSubscribeChoice) {
+  quickSubscribeChoice.value = choice;
+  if (choice === "clash-split") clashSubscriptionProfile.value = "split";
+  else if (choice === "clash-global") clashSubscriptionProfile.value = "global";
+}
+
+function quickSubscribeFormat(): SubscriptionFormat {
+  switch (quickSubscribeChoice.value) {
+  case "auto":
+    return "auto";
+  case "clash-split":
+    clashSubscriptionProfile.value = "split";
+    return "clash";
+  case "clash-global":
+    clashSubscriptionProfile.value = "global";
+    return "clash";
+  case "shadowrocket":
+    return "shadowrocket";
+  case "v2rayn":
+    return "v2rayn";
+  default:
+    return "singbox";
+  }
+}
+
+async function copyQuickSubscription() {
+  if (!subscription.value) return;
+  await act(async () => {
+    const format = quickSubscribeFormat();
+    await writeClipboardText(subscriptionURL(format));
+    notice.value = tr("订阅链接已复制", "Subscription link copied");
+  });
+}
+
+function showQuickSubscriptionQR() {
+  const format = quickSubscribeFormat();
+  qrSubscriptionFormat.value = format;
+  openModal("qr");
+}
+
+function openFleetServerAction(server: RemoteServerView, action: "edit" | "install") {
+  if (action === "edit") openEditServerModal(server);
+  else void showInstallForServer(server);
+}
+
+function fillServerForm(server: RemoteServerView | null) {
+  serverForm.name = server?.name ?? "";
+  serverForm.role = server?.role ?? "";
+  serverForm.countryCode = server?.countryCode ?? "";
+  serverForm.host = server?.host ?? "";
+  serverForm.billingMode = server?.billingMode || "bidirectional";
+  serverForm.resetDay = server?.resetDay || 1;
+  serverForm.quotaGB = server && server.quotaBytes > 0 ? Number((server.quotaBytes / BYTES_PER_GIB).toFixed(2)) : 0;
+  serverForm.expiresAt = server?.expiresAt ?? "";
+  serverForm.notes = server?.notes ?? "";
+  serverForm.calibratedUsedGB = "";
+}
+
+function openCreateServerModal() {
+  serverFormError.value = "";
+  editingServerId.value = null;
+  fillServerForm(null);
+  showServerModal.value = true;
+}
+
+function openEditServerModal(server: RemoteServerView) {
+  serverFormError.value = "";
+  editingServerId.value = server.id;
+  fillServerForm(server);
+  showServerModal.value = true;
+}
+
+function showInstallInfo(command: string, name: string) {
+  installInfo.value = { command, name };
+  installCopied.value = false;
+  showInstallModal.value = true;
+}
+
+async function saveServerModal() {
+  serverFormError.value = "";
+  const quotaGB = Number(serverForm.quotaGB);
+  if (!Number.isFinite(quotaGB) || quotaGB < 0) {
+    serverFormError.value = tr("月配额不能为负数", "Monthly quota cannot be negative");
+    return;
+  }
+  const resetDay = Math.trunc(Number(serverForm.resetDay));
+  if (!Number.isFinite(resetDay) || resetDay < 1 || resetDay > 28) {
+    serverFormError.value = tr("账单重置日必须在 1 到 28 之间", "Billing reset day must be between 1 and 28");
+    return;
+  }
+  const payload: Record<string, unknown> = {
+    name: serverForm.name, role: serverForm.role, countryCode: serverForm.countryCode, host: serverForm.host,
+    billingMode: serverForm.billingMode, resetDay, quotaBytes: Math.round(quotaGB * BYTES_PER_GIB),
+    expiresAt: serverForm.expiresAt, notes: serverForm.notes
+  };
+  if (editingServerId.value !== null) {
+    const trimmed = String(serverForm.calibratedUsedGB ?? "").trim();
+    if (trimmed !== "") {
+      const calibratedGB = Number(trimmed);
+      if (!Number.isFinite(calibratedGB) || calibratedGB < 0) {
+        serverFormError.value = tr("校准流量必须是非负数字", "Calibrated traffic must be a non-negative number");
+        return;
+      }
+      payload.calibratedUsedBytes = Math.round(calibratedGB * BYTES_PER_GIB);
+    }
+  }
+  serverSaving.value = true;
+  try {
+    if (editingServerId.value !== null) {
+      await request(`/api/v1/fleet/servers/${editingServerId.value}`, { method: "PUT", body: JSON.stringify(payload) });
+      await loadFleetOverview().catch(() => undefined);
+      showServerModal.value = false;
+      notice.value = tr("服务器已更新", "Server updated");
+    } else {
+      const created = await request<{ server: RemoteServerView; agentToken: string; installCommand: string }>(
+        "/api/v1/fleet/servers", { method: "POST", body: JSON.stringify(payload) }
+      );
+      issuedCommands[created.server.id] = created.installCommand;
+      await loadFleetOverview().catch(() => undefined);
+      showServerModal.value = false;
+      showInstallInfo(created.installCommand, created.server.name);
+      notice.value = tr("服务器已创建，请复制安装命令到目标 VPS", "Server created; copy the install command to the target VPS");
+    }
+  } catch (caught) {
+    serverFormError.value = apiErrorMessage(caught, tr("保存服务器失败", "Failed to save server"));
+  } finally {
+    serverSaving.value = false;
+  }
+}
+
+async function rotateServerToken() {
+  if (editingServerId.value === null) return;
+  const server = fleetServers.value.find(item => item.id === editingServerId.value);
+  if (!confirm(tr("重置 Agent Token？旧 Token 会立即失效，需要重新安装或更新目标 VPS 配置。", "Reset the agent token? The old token stops working immediately."))) return;
+  try {
+    const result = await request<{ agentToken: string; installCommand: string }>(
+      `/api/v1/fleet/servers/${editingServerId.value}/rotate-token`, { method: "POST" }
+    );
+    issuedCommands[editingServerId.value] = result.installCommand;
+    showServerModal.value = false;
+    showInstallInfo(result.installCommand, server?.name || "");
+    notice.value = tr("Agent Token 已重置", "Agent token reset");
+    await loadFleetOverview().catch(() => undefined);
+  } catch (caught) {
+    serverFormError.value = apiErrorMessage(caught, tr("重置 Token 失败", "Failed to reset token"));
+  }
+}
+
+async function showInstallForServer(server: RemoteServerView) {
+  if (issuedCommands[server.id]) {
+    showInstallInfo(issuedCommands[server.id], server.name);
+    return;
+  }
+  if (!confirm(tr("Token 仅在创建或重置时展示一次。是否重置 Token 并生成新的安装命令？", "The token is only shown once when created or reset. Reset the token to generate a new install command?"))) return;
+  try {
+    const result = await request<{ agentToken: string; installCommand: string }>(
+      `/api/v1/fleet/servers/${server.id}/rotate-token`, { method: "POST" }
+    );
+    issuedCommands[server.id] = result.installCommand;
+    showInstallInfo(result.installCommand, server.name);
+    await loadFleetOverview().catch(() => undefined);
+  } catch (caught) {
+    error.value = apiErrorMessage(caught, tr("重置 Token 失败", "Failed to reset token"));
+  }
+}
+
+async function copyInstallCommand() {
+  if (!installInfo.value) return;
+  await writeClipboardText(installInfo.value.command);
+  if (installCopyTimer !== null) window.clearTimeout(installCopyTimer);
+  installCopied.value = true;
+  installCopyTimer = window.setTimeout(() => { installCopied.value = false; installCopyTimer = null; }, 1600);
+  notice.value = tr("安装命令已复制", "Install command copied");
+}
+
+async function deleteServerConfirm(server: RemoteServerView) {
+  if (!confirm(tr(`删除“${server.name}”及其全部业务监控？`, `Delete “${server.name}” and all of its monitors?`))) return;
+  error.value = "";
+  try {
+    await request(`/api/v1/fleet/servers/${server.id}`, { method: "DELETE" });
+    delete issuedCommands[server.id];
+    await loadFleetOverview().catch(() => undefined);
+    notice.value = tr("服务器已删除", "Server deleted");
+  } catch (caught) {
+    error.value = apiErrorMessage(caught, tr("删除服务器失败", "Failed to delete server"));
+  }
+}
+
+function openCreateMonitorModal() {
+  monitorFormError.value = "";
+  editingMonitorId.value = null;
+  monitorForm.serverId = 0;
+  monitorForm.name = "";
+  monitorForm.kind = "http";
+  monitorForm.target = "";
+  monitorForm.expectedStatus = 200;
+  monitorForm.intervalSec = 60;
+  monitorForm.timeoutSec = 8;
+  monitorForm.enabled = true;
+  showMonitorModal.value = true;
+}
+
+function openEditMonitorModal(monitor: ServiceMonitorView) {
+  monitorFormError.value = "";
+  editingMonitorId.value = monitor.id;
+  monitorForm.serverId = monitor.serverId;
+  monitorForm.name = monitor.name;
+  monitorForm.kind = monitor.kind;
+  monitorForm.target = monitor.target;
+  monitorForm.expectedStatus = monitor.expectedStatus;
+  monitorForm.intervalSec = monitor.intervalSec;
+  monitorForm.timeoutSec = monitor.timeoutSec;
+  monitorForm.enabled = monitor.enabled;
+  showMonitorModal.value = true;
+}
+
+async function saveMonitorModal() {
+  monitorFormError.value = "";
+  monitorSaving.value = true;
+  const payload = {
+    serverId: Number(monitorForm.serverId) || 0,
+    name: monitorForm.name,
+    kind: monitorForm.kind,
+    target: monitorForm.target,
+    expectedStatus: monitorForm.kind === "http" ? Math.trunc(Number(monitorForm.expectedStatus)) || 0 : 0,
+    intervalSec: Math.trunc(Number(monitorForm.intervalSec)),
+    timeoutSec: Math.trunc(Number(monitorForm.timeoutSec)),
+    enabled: Boolean(monitorForm.enabled)
+  };
+  try {
+    if (editingMonitorId.value !== null) {
+      await request(`/api/v1/fleet/monitors/${editingMonitorId.value}`, { method: "PUT", body: JSON.stringify(payload) });
+      notice.value = tr("业务监控已更新", "Monitor updated");
+    } else {
+      await request("/api/v1/fleet/monitors", { method: "POST", body: JSON.stringify(payload) });
+      notice.value = tr("业务监控已创建", "Monitor created");
+    }
+    showMonitorModal.value = false;
+    await loadFleetOverview().catch(() => undefined);
+  } catch (caught) {
+    monitorFormError.value = apiErrorMessage(caught, tr("保存业务监控失败", "Failed to save monitor"));
+  } finally {
+    monitorSaving.value = false;
+  }
+}
+
+async function deleteMonitorConfirm(monitor: ServiceMonitorView) {
+  if (!confirm(tr(`删除业务监控“${monitor.name}”？`, `Delete monitor “${monitor.name}”?`))) return;
+  error.value = "";
+  try {
+    await request(`/api/v1/fleet/monitors/${monitor.id}`, { method: "DELETE" });
+    await loadFleetOverview().catch(() => undefined);
+    notice.value = tr("业务监控已删除", "Monitor deleted");
+  } catch (caught) {
+    error.value = apiErrorMessage(caught, tr("删除业务监控失败", "Failed to delete monitor"));
+  }
+}
+
+async function recheckAllMonitors() {
+  if (recheckingAll.value) return;
+  recheckingAll.value = true;
+  try {
+    const targets = fleetMonitors.value.filter(monitor => monitor.enabled);
+    await Promise.all(targets.map(monitor =>
+      request(`/api/v1/fleet/monitors/${monitor.id}/check`, { method: "POST" }).catch(() => undefined)
+    ));
+    await loadFleetOverview().catch(() => undefined);
+    notice.value = tr("已完成全部业务心跳检测", "All service heartbeats rechecked");
+  } finally {
+    recheckingAll.value = false;
+  }
+}
+
+async function checkOverviewMonitor(monitor: ServiceMonitorView) {
+  if (checkingMonitorId.value !== null) return;
+  checkingMonitorId.value = monitor.id;
+  error.value = "";
+  try {
+    const updated = await request<ServiceMonitorView>(`/api/v1/fleet/monitors/${monitor.id}/check`, { method: "POST" });
+    await loadFleetOverview().catch(() => undefined);
+    notice.value = updated.lastStatus === "up"
+      ? tr(`“${monitor.name}”检测正常`, `“${monitor.name}” is healthy`)
+      : tr(`“${monitor.name}”检测结果：${monitorPillMetric(updated)}`, `“${monitor.name}” result: ${monitorPillMetric(updated)}`);
+  } catch (caught) {
+    error.value = apiErrorMessage(caught, tr("检测失败", "Check failed"));
+  } finally {
+    checkingMonitorId.value = null;
+  }
 }
 
 onMounted(() => {
+  window.addEventListener("keydown", handleKeydown);
   void bootstrap();
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeydown);
+  if (installCopyTimer !== null) window.clearTimeout(installCopyTimer);
   eventSource?.close();
   if (eventWatchdog !== null) window.clearInterval(eventWatchdog);
   if (noticeTimer !== null) window.clearTimeout(noticeTimer);
@@ -482,7 +1234,9 @@ async function refreshAll() {
     loadServerName(), loadPublicHost(), loadNodePortSettings(), loadProtocolPrerequisites(),
     loadTrafficSettings().catch(() => undefined),
     loadOutboundStrategy().catch(() => undefined),
-    loadSubscriptionRules().catch(() => undefined)
+    loadSubscriptionRules().catch(() => undefined),
+    loadFleetOverview().catch(() => undefined),
+    loadLandingSummary()
   ]);
   const failed = results.find(result => result.status === "rejected");
   if (failed?.status === "rejected") throw failed.reason;
@@ -522,6 +1276,14 @@ function normalizeManualProxyEndpoint() {
   residentialForm.port = port;
 }
 
+function openResidentialModal() {
+  residentialError.value = "";
+  if (!residentialForm.nodeId && residentialEligibleNodes.value.length) {
+    residentialForm.nodeId = residentialEligibleNodes.value[0].id;
+  }
+  openModal("residential");
+}
+
 async function createResidentialNode() {
   residentialError.value = "";
   error.value = "";
@@ -554,6 +1316,7 @@ async function createResidentialNode() {
     } else {
       notice.value = tr("静态代理节点已创建；可直接复制节点链接导入客户端", "Static proxy node created; copy its link directly into your client");
     }
+    if (activeModal.value === "residential") closeModal();
   } catch (caught) {
     if (isNetworkFetchError(caught)) {
       residentialError.value = tr(
@@ -584,6 +1347,14 @@ async function checkOutbound(outboundId: number) {
   }
 }
 
+async function shareNode(node: NodeRecord) {
+  await act(async () => {
+    const result = await request<{ uri: string }>(`/api/v1/nodes/${node.id}/export`);
+    await writeClipboardText(result.uri);
+    notice.value = tr("节点链接已复制", "Node link copied");
+  });
+}
+
 async function copyTemporaryNode(node: NodeRecord) {
   await act(async () => {
     const result = await request<{ uri: string }>(`/api/v1/nodes/${node.id}/export`);
@@ -606,8 +1377,24 @@ function temporarySource(node: NodeRecord) {
   return source === "manual" ? source : "";
 }
 
+function pushNetworkSample(next: Status) {
+  const down = Math.max(0, Number(next.network?.downloadBytesPerSecond) || 0);
+  const up = Math.max(0, Number(next.network?.uploadBytesPerSecond) || 0);
+  if (!networkHistory.value.length) {
+    networkHistory.value = Array.from({ length: NETWORK_HISTORY_SIZE }, () => ({ down, up }));
+    return;
+  }
+  networkHistory.value = [...networkHistory.value.slice(-(NETWORK_HISTORY_SIZE - 1)), { down, up }];
+}
+
 async function loadStatus() {
-  status.value = normalizeStatus(await request<Status>("/api/v1/system/status"));
+  const next = normalizeStatus(await request<Status>("/api/v1/system/status"));
+  status.value = next;
+  pushNetworkSample(next);
+}
+
+async function loadFleetOverview() {
+  fleetOverview.value = await request<FleetOverview>("/api/v1/fleet/overview");
 }
 
 function normalizeStatus(value: Status): Status {
@@ -667,8 +1454,83 @@ async function loadTrafficSettings() {
 
 async function openTrafficCalibration() {
   trafficError.value = "";
+  calibrateTarget.value = "local";
   await loadTrafficSettings().catch(() => undefined);
-  showTrafficModal.value = true;
+  openModal("calibrate");
+}
+
+async function applyCalibrateTarget() {
+  trafficError.value = "";
+  if (calibrateTarget.value === "local") {
+    await loadTrafficSettings().catch(() => undefined);
+    return;
+  }
+  const server = fleetServers.value.find(item => String(item.id) === calibrateTarget.value);
+  if (!server) return;
+  trafficForm.resetDay = server.resetDay || 1;
+  trafficForm.billingMode = (server.billingMode || "bidirectional") as TrafficBillingMode;
+  trafficForm.quotaGB = server.quotaBytes > 0 ? Number((server.quotaBytes / BYTES_PER_GIB).toFixed(2)) : 0;
+  trafficForm.calibratedUsedGB = "";
+}
+
+async function openRemoteCalibration(server: RemoteServerView) {
+  calibrateTarget.value = String(server.id);
+  await applyCalibrateTarget();
+  openModal("calibrate");
+}
+
+async function submitCalibration() {
+  if (calibrateTarget.value === "local") {
+    await saveTrafficSettings();
+    return;
+  }
+  trafficError.value = "";
+  const server = fleetServers.value.find(item => String(item.id) === calibrateTarget.value);
+  if (!server) {
+    trafficError.value = tr("未找到要校准的服务器", "Server not found");
+    return;
+  }
+  const resetDay = Math.trunc(Number(trafficForm.resetDay));
+  const quotaGB = Number(trafficForm.quotaGB);
+  if (!Number.isFinite(resetDay) || resetDay < 1 || resetDay > 28) {
+    trafficError.value = tr("账单重置日必须在 1 到 28 之间", "Billing reset day must be between 1 and 28");
+    return;
+  }
+  if (!Number.isFinite(quotaGB) || quotaGB < 0) {
+    trafficError.value = tr("月配额不能为负数", "Monthly quota cannot be negative");
+    return;
+  }
+  const payload: Record<string, unknown> = {
+    name: server.name,
+    role: server.role,
+    countryCode: server.countryCode,
+    host: server.host,
+    billingMode: trafficForm.billingMode,
+    resetDay,
+    quotaBytes: Math.round(quotaGB * BYTES_PER_GIB),
+    expiresAt: server.expiresAt,
+    notes: server.notes
+  };
+  const trimmed = String(trafficForm.calibratedUsedGB ?? "").trim();
+  if (trimmed !== "") {
+    const calibratedGB = Number(trimmed);
+    if (!Number.isFinite(calibratedGB) || calibratedGB < 0) {
+      trafficError.value = tr("校准流量必须是非负数字", "Calibrated traffic must be a non-negative number");
+      return;
+    }
+    payload.calibratedUsedBytes = Math.round(calibratedGB * BYTES_PER_GIB);
+  }
+  trafficSaving.value = true;
+  try {
+    await request(`/api/v1/fleet/servers/${server.id}`, { method: "PUT", body: JSON.stringify(payload) });
+    await loadFleetOverview().catch(() => undefined);
+    notice.value = tr("流量配额已校准", "Traffic quota calibrated");
+    closeModal();
+  } catch (caught) {
+    trafficError.value = apiErrorMessage(caught, tr("校准流量失败", "Failed to calibrate traffic"));
+  } finally {
+    trafficSaving.value = false;
+  }
 }
 
 async function saveTrafficSettings() {
@@ -710,7 +1572,7 @@ async function saveTrafficSettings() {
     });
     applyTrafficSettingsToForm(updated);
     await loadStatus().catch(() => undefined);
-    showTrafficModal.value = false;
+    if (activeModal.value === "calibrate") closeModal();
     notice.value = tr("月流量统计与校准设置已保存", "Monthly traffic settings saved");
   } catch (caught) {
     trafficError.value = apiErrorMessage(caught, tr("保存流量设置失败", "Failed to save traffic settings"));
@@ -748,11 +1610,6 @@ async function loadSubscriptionRules() {
   rulesForm.blockQuic = subscriptionRules.blockQuic;
 }
 
-async function openSubscriptionRules() {
-  rulesError.value = "";
-  await loadSubscriptionRules().catch(() => undefined);
-  showSubscriptionRules.value = true;
-}
 
 function parseDomainLines(text: string): string[] {
   return text
@@ -779,7 +1636,8 @@ async function saveSubscriptionRules() {
     rulesForm.directText = subscriptionRules.directDomains.join("\n");
     rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
     rulesForm.blockQuic = subscriptionRules.blockQuic;
-    showSubscriptionRules.value = false;
+    await loadClashPreview(clashSubscriptionProfile.value);
+    if (activeModal.value === "rulesBulk") closeModal();
     notice.value = tr("订阅分流规则已更新，下次拉取订阅即时生效", "Subscription routing rules updated");
   } catch (caught) {
     rulesError.value = apiErrorMessage(caught, tr("保存订阅规则失败", "Failed to save subscription rules"));
@@ -803,11 +1661,6 @@ async function loadClashPreview(profile = clashSubscriptionProfile.value) {
   }
 }
 
-async function openClashPreview() {
-  clashPreviewCopied.value = false;
-  showClashPreview.value = true;
-  await loadClashPreview(clashSubscriptionProfile.value);
-}
 
 async function switchClashPreviewProfile(profile: ClashSubscriptionProfile) {
   clashSubscriptionProfile.value = profile;
@@ -832,10 +1685,15 @@ function connectEvents() {
   eventsHealthKnown.value = false;
   eventSource = new EventSource("/api/v1/events");
   eventSource.addEventListener("status", event => {
-    status.value = normalizeStatus(JSON.parse((event as MessageEvent).data) as Status);
+    const next = normalizeStatus(JSON.parse((event as MessageEvent).data) as Status);
+    status.value = next;
+    pushNetworkSample(next);
     lastEventAt = Date.now();
     eventsConnected.value = true;
     eventsHealthKnown.value = true;
+  });
+  eventSource.addEventListener("fleet", event => {
+    fleetOverview.value = JSON.parse((event as MessageEvent).data) as FleetOverview;
   });
   eventSource.onerror = () => {
     eventsConnected.value = false;
@@ -1036,10 +1894,91 @@ async function updateNodeStartPort() {
   });
 }
 
+function applyAlertSettingsToForm(view: AlertSettingsView) {
+  alertSettings.value = view;
+  alertForm.enabled = Boolean(view.enabled);
+  alertForm.cooldownMinutes = view.cooldownMinutes || 10;
+  alertForm.telegramEnabled = Boolean(view.telegramEnabled);
+  alertForm.telegramBotToken = "";
+  alertForm.clearBotToken = false;
+  alertForm.telegramChatId = view.telegramChatId || "";
+  alertForm.webhookEnabled = Boolean(view.webhookEnabled);
+  alertForm.webhookUrl = view.webhookUrl || "";
+  alertForm.webhookSecret = "";
+  alertForm.clearWebhookSecret = false;
+  alertForm.events = {
+    monitorDown: view.events?.monitorDown ?? true,
+    certExpiring: view.events?.certExpiring ?? true,
+    serverOffline: view.events?.serverOffline ?? true,
+    trafficQuota: view.events?.trafficQuota ?? true,
+    outboundFailure: view.events?.outboundFailure ?? true
+  };
+}
+
+async function loadAlertSettings() {
+  alertError.value = "";
+  const result = await request<AlertSettingsView>("/api/v1/settings/alerts");
+  applyAlertSettingsToForm(result);
+}
+
+async function saveAlertSettings() {
+  alertError.value = "";
+  alertSaving.value = true;
+  try {
+    const saved = await request<AlertSettingsView>("/api/v1/settings/alerts", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: alertForm.enabled,
+        cooldownMinutes: Math.trunc(Number(alertForm.cooldownMinutes)) || 10,
+        telegramEnabled: alertForm.telegramEnabled,
+        telegramBotToken: alertForm.telegramBotToken,
+        clearBotToken: alertForm.clearBotToken,
+        telegramChatId: alertForm.telegramChatId,
+        webhookEnabled: alertForm.webhookEnabled,
+        webhookUrl: alertForm.webhookUrl,
+        webhookSecret: alertForm.webhookSecret,
+        clearWebhookSecret: alertForm.clearWebhookSecret,
+        events: { ...alertForm.events }
+      })
+    });
+    applyAlertSettingsToForm(saved);
+    notice.value = tr("告警配置已保存", "Alert settings saved");
+  } catch (caught) {
+    alertError.value = apiErrorMessage(caught, tr("告警配置保存失败", "Failed to save alert settings"));
+  } finally {
+    alertSaving.value = false;
+  }
+}
+
+async function testAlertSettings() {
+  alertError.value = "";
+  alertTesting.value = true;
+  try {
+    const resp = await request<{ results: AlertTestResult[] }>("/api/v1/settings/alerts/test", {
+      method: "POST",
+      body: JSON.stringify({ channel: "all" })
+    });
+    const failed = (resp.results ?? []).filter(item => !item.ok);
+    if (failed.length) {
+      alertError.value = failed.map(item => `${item.channel}: ${item.error || tr("失败", "failed")}`).join("；");
+    } else {
+      notice.value = tr("测试告警已发送", "Test alert sent");
+    }
+    await loadAlertSettings().catch(() => undefined);
+  } catch (caught) {
+    alertError.value = apiErrorMessage(caught, tr("发送测试告警失败", "Failed to send test alert"));
+  } finally {
+    alertTesting.value = false;
+  }
+}
+
 function openSystemSettings() {
+  settingsCategory.value = "basic";
   Object.assign(protocolPrerequisitesDraft, protocolPrerequisites);
   outboundStrategyDraft.value = outboundStrategy.value;
   trafficError.value = "";
+  alertError.value = "";
+  void loadAlertSettings().catch(() => undefined);
   if (!protocolPrerequisitesDraft.cloudflareTunnelOriginPort) {
     protocolPrerequisitesDraft.cloudflareTunnelOriginPort = 2080;
   }
@@ -1051,7 +1990,7 @@ function openSystemSettings() {
       protocolPrerequisitesDraft.cloudflareTunnelDomain = "argo.demo.jui.test";
     }
   }
-  showSystemSettings.value = true;
+  openModal("settings");
 }
 
 async function verifyProtocolPrerequisite(target: "https" | "cloudflare") {
@@ -1119,7 +2058,7 @@ async function loadLogs() {
   await act(async () => {
     const result = await request<{ logs: string }>("/api/v1/system/logs?limit=200");
     logs.value = result.logs;
-    showLogs.value = true;
+    openModal("logs");
   });
 }
 
@@ -1133,6 +2072,7 @@ function subscriptionURL(format: SubscriptionFormat) {
     ? (subscription.value.clashGlobalPath || `${subscription.value.clashPath}&profile=global`)
     : subscription.value.clashPath;
   const paths: Record<SubscriptionFormat, string> = {
+    auto: subscription.value.autoPath || `/sub/${subscription.value.token}`,
     base64: subscription.value.base64Path,
     v2rayn: subscription.value.v2rayNPath,
     shadowrocket: subscription.value.shadowrocketPath,
@@ -1179,13 +2119,10 @@ async function copySubscription(format: SubscriptionFormat) {
   notice.value = `${profile?.label ?? tr("订阅", "Subscription")}${tr("链接已复制", " link copied")}`;
 }
 
-function openSubscriptionLinks() {
-  showSubscriptionLinks.value = true;
-}
 
 function openSubscriptionQR() {
   qrSubscriptionFormat.value = "base64";
-  showSubscriptionQR.value = true;
+  openModal("qr");
 }
 
 async function act(action: () => Promise<void>) {
@@ -1236,7 +2173,7 @@ function outboundStrategyLabel(strategy?: string) {
 
 function protocolLabel(protocol: string) {
   return ({
-    vless_reality: "XTLS+Reality",
+    vless_reality: "Reality",
     vless_grpc_reality: "gRPC+Reality", vless_ws_tls: "VLESS-WS",
     vless_argo: "Argo", trojan_tls: "Trojan TLS",
     hysteria2: "Hysteria2", tuic: "TUIC", anytls: "AnyTLS",
@@ -1263,526 +2200,885 @@ function outboundGeoSubtitle(node: NodeRecord): string {
   <div v-if="loading" class="center-screen"><div class="loader"></div></div>
 
   <main v-else-if="!session" class="auth-shell">
-    <section class="auth-copy" :class="{ 'auth-copy-english': language === 'en' }">
-      <div class="brand"><span>J</span> J-UI</div>
-      <h1>{{ tr("轻松订阅", "Easy subscription") }}<br><em>{{ tr("简单掌控", "Easy management") }}</em></h1>
-    </section>
     <form class="auth-card" @submit.prevent="submitLogin">
-      <h2>{{ tr("欢迎回来", "Welcome back") }}</h2>
+      <div class="auth-brand"><div class="brand-mark">J</div><div><strong>J-UI</strong><span>{{ tr("轻量代理与多机总控台", "Lightweight proxy & fleet console") }}</span></div></div>
+      <h2>{{ tr("登录控制台", "Sign in") }}</h2>
+      <p v-if="error" class="alert error">{{ error }}</p>
       <label>{{ tr("用户名", "Username") }}<input v-model="login.username" autocomplete="username" required></label>
       <label>{{ tr("密码", "Password") }}<input v-model="login.password" type="password" autocomplete="current-password" required></label>
-      <p v-if="error" class="alert error">{{ error }}</p>
-      <button class="primary" type="submit">{{ tr("登录控制台", "Sign in") }}</button>
+      <button class="btn-primary auth-submit" type="submit">{{ tr("登录控制台", "Sign in") }}</button>
     </form>
   </main>
 
   <main v-else-if="session.setupRequired" class="setup-shell">
     <form class="auth-card setup-card" @submit.prevent="finishSetup">
+      <div class="auth-brand"><div class="brand-mark">J</div><div><strong>J-UI</strong><span>{{ tr("首次初始化", "First-time setup") }}</span></div></div>
       <h2>{{ tr("设置公网地址", "Set Public Address") }}</h2>
       <p>{{ tr("该地址会写入节点链接与订阅，可填写域名或公网 IP，不要包含协议或端口。", "This address is used in node links and subscriptions. Enter a domain or public IP without a scheme or port.") }}</p>
       <label>{{ tr("域名或 IP", "Domain or IP") }}<input v-model="publicHost" placeholder="node.example.com" required></label>
       <p v-if="error" class="alert error">{{ error }}</p>
-      <button class="primary" type="submit">{{ tr("完成初始化", "Finish Setup") }}</button>
+      <button class="btn-primary auth-submit" type="submit">{{ tr("完成初始化", "Finish Setup") }}</button>
     </form>
   </main>
 
-  <div v-else class="app-shell kui-shell">
-    <section class="workspace">
-      <header class="kui-header">
-        <div class="header-module brand-module">
-          <div class="header-brand"><div class="brand"><span>J</span> J-UI</div></div>
-          <span class="header-divider" aria-hidden="true"></span>
-          <a class="top-action fixed-action" href="https://github.com/Suparluxi/j-ui" target="_blank" rel="noreferrer" :aria-label="tr('GitHub 仓库', 'GitHub')"><span class="action-icon" aria-hidden="true">🐙</span><span class="action-label">{{ tr("GitHub 仓库", "GitHub") }}</span></a>
+  <div v-else class="app">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <div class="brand-mark">J</div>
+          <span class="status-dot" :class="{ err: !eventsConnected || status?.services.singBox !== 'active' }" :title="eventsConnected ? tr('实时监控中', 'Live') : tr('状态重连中', 'Retrying')"></span>
+          <CountryFlag :code="countryCode" />
+          <span class="server-name" :title="serverName || 'J-UI'">{{ serverName || "J-UI" }}</span>
+          <span class="host-capsule" :class="{ masked: publicAddressBlurred }" data-testid="public-address" :title="primaryAddress || tr('未设置', 'Not set')">
+            <span class="host-text">{{ primaryAddress || tr("未设置", "Not set") }}</span>
+            <button class="btn-icon host-toggle" type="button" :aria-label="publicAddressBlurred ? tr('显示 IP 地址', 'Show IP addresses') : tr('模糊 IP 地址', 'Blur IP addresses')" :title="publicAddressBlurred ? tr('显示 IP 地址', 'Show IP addresses') : tr('模糊 IP 地址', 'Blur IP addresses')" @click="togglePublicAddressVisibility">
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/><path v-if="!publicAddressBlurred" d="m4 4 16 16"/></svg>
+            </button>
+          </span>
         </div>
-        <div class="header-module monitor-module">
-          <span class="top-action fixed-action live-chip" :aria-label="eventsConnected ? tr('实时监控中', 'Live') : tr('状态重连中', 'Retrying')"><i class="status-pulse" :class="{ reconnecting: !eventsConnected }" aria-hidden="true"></i><span class="action-label">{{ eventsConnected ? tr("实时监控中", "Live") : tr("状态重连中", "Retrying") }}</span></span>
+
+        <div class="top-metrics" aria-label="本机实时状态">
+          <div class="metric-seg" :title="`CPU ${(status?.cpuPercent ?? 0).toFixed(1)}% · ${tr('负载', 'Load')} ${(status?.load ?? [0, 0, 0]).map(value => value.toFixed(2)).join(' / ')}`">
+            <span class="metric-label">CPU</span>
+            <span class="mini-track"><i :style="{ width: Math.min(100, status?.cpuPercent ?? 0) + '%' }"></i></span>
+            <span class="metric-value num">{{ (status?.cpuPercent ?? 0).toFixed(0) }}%</span>
+          </div>
+          <div class="metric-seg" :title="`${tr('内存', 'Memory')} ${bytes(status?.memory.usedBytes)} / ${bytes(status?.memory.totalBytes)}`">
+            <span class="metric-label">{{ tr("内存", "Mem") }}</span>
+            <span class="mini-track"><i class="ok" :style="{ width: Math.min(100, status?.memory.percent ?? 0) + '%' }"></i></span>
+            <span class="metric-value num">{{ (status?.memory.percent ?? 0).toFixed(0) }}%</span>
+          </div>
+          <div class="metric-seg" :title="`${tr('磁盘', 'Disk')} ${bytes(status?.disk.usedBytes)} / ${bytes(status?.disk.totalBytes)}`">
+            <span class="metric-label">{{ tr("磁盘", "Disk") }}</span>
+            <span class="mini-track"><i class="warn-fill" :style="{ width: Math.min(100, status?.disk.percent ?? 0) + '%' }"></i></span>
+            <span class="metric-value num">{{ (status?.disk.percent ?? 0).toFixed(0) }}%</span>
+          </div>
+          <div class="metric-seg metric-net" :title="trafficBreakdownTitle">
+            <span class="net-down num">↓ {{ bytes(status?.network.downloadBytesPerSecond) }}/s</span>
+            <span class="net-up num">↑ {{ bytes(status?.network.uploadBytesPerSecond) }}/s</span>
+          </div>
+          <div class="metric-seg metric-uptime num" :title="tr('运行时长', 'Uptime')">{{ shortUptime(status?.uptimeSeconds) }}</div>
         </div>
-        <div class="header-module header-actions">
-          <button class="top-action" type="button" :aria-label="tr('显示订阅链接', 'Show subscription links')" :disabled="!subscription" @click="openSubscriptionLinks"><span class="action-icon" aria-hidden="true">🔗</span><span class="action-label">{{ tr("订阅链接", "Subscriptions") }}</span></button>
-          <button class="top-action" type="button" :aria-label="tr('显示订阅二维码', 'Show subscription QR codes')" :disabled="!subscription" @click="openSubscriptionQR"><span class="action-icon" aria-hidden="true">📱</span><span class="action-label">{{ tr("二维码", "QR Codes") }}</span></button>
-          <button class="top-action" type="button" :aria-label="theme === 'light' ? tr('切换为夜间模式', 'Switch to dark mode') : tr('切换为日间模式', 'Switch to light mode')" @click="toggleTheme"><span class="action-icon" aria-hidden="true">{{ theme === "light" ? "☀️" : "🌙" }}</span><span class="action-label">{{ theme === "light" ? tr("日间", "Light") : tr("夜间", "Dark") }}</span></button>
-          <button class="top-action" type="button" :aria-label="tr('刷新页面数据', 'Refresh page data')" @click="retryRefresh"><span class="action-icon" aria-hidden="true">🔄</span><span class="action-label">{{ tr("刷新", "Refresh") }}</span></button>
-          <button class="top-action settings-button" type="button" :aria-label="tr('系统设置', 'System Settings')" @click="openSystemSettings"><span class="action-icon" aria-hidden="true">⚙️</span><span class="action-label">{{ tr("系统设置", "Settings") }}</span></button>
-          <button class="top-action logout-button" type="button" :aria-label="tr('退出', 'Sign out')" @click="logout"><span class="action-icon" aria-hidden="true">🚪</span><span class="action-label">{{ tr("退出", "Sign out") }}</span></button>
+
+        <div class="top-ops">
+          <button class="btn-icon" type="button" :title="tr('系统日志', 'System Logs')" :aria-label="tr('系统日志', 'System Logs')" data-op="logs" @click="loadLogs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg></button>
+          <button class="btn-icon" type="button" :title="tr('下载备份', 'Download Backup')" :aria-label="tr('下载备份', 'Download Backup')" data-op="backup" @click="createBackup"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
+          <button class="btn-icon" type="button" :title="tr('系统设置', 'System Settings')" :aria-label="tr('系统设置', 'System Settings')" data-op="settings" @click="openSystemSettings"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></button>
+          <button class="btn-text" type="button" :title="tr('重启面板', 'Restart Panel')" :aria-label="tr('重启面板', 'Restart Panel')" data-op="restart" @click="restartService"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>{{ tr("重启", "Restart") }}</button>
+          <span class="top-divider"></span>
+          <button class="btn-icon" type="button" :title="theme === 'light' ? tr('切换为夜间模式', 'Switch to dark mode') : tr('切换为日间模式', 'Switch to light mode')" :aria-label="theme === 'light' ? tr('切换为夜间模式', 'Switch to dark mode') : tr('切换为日间模式', 'Switch to light mode')" @click="toggleTheme"><template v-if="theme === 'light'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg></template><template v-else><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></template></button>
+          <button class="btn-icon" type="button" :title="tr('刷新状态', 'Refresh')" :aria-label="tr('刷新页面数据', 'Refresh data')" @click="retryRefresh"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+          <button class="btn-icon logout-button" type="button" :title="tr('退出登录', 'Sign out')" :aria-label="tr('退出登录', 'Sign out')" @click="logout"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg></button>
         </div>
-      </header>
+      </div>
+    </header>
 
-      <p v-if="systemInfo.demoPreview" class="alert warning" role="status">{{ tr("本地界面演示：节点和规则均为示例，操作不会应用到 VPS。请勿在这里填写真实节点链接。", "Local UI preview: nodes and rules are samples. Changes do not reach a VPS. Do not enter real node links here.") }}</p>
-
-      <p v-if="session.defaultCredentials" class="alert warning default-password-warning">{{ tr("当前密码为默认密码，请及时修改！", "The current password is the default password. Change it immediately!") }}</p>
-      <p v-if="error && !showSystemSettings" class="alert error">{{ error }} <button class="danger-link" type="button" @click="retryRefresh">{{ tr("重试加载", "Retry") }}</button></p>
-      <p v-if="notice && !showSystemSettings" class="alert success">{{ notice }}</p>
-      <p v-if="eventsHealthKnown && !eventsConnected" class="alert warning">{{ tr("实时状态连接已中断；当前指标可能已经过期。", "The live status connection was interrupted; displayed metrics may be stale.") }}</p>
-
-      <div v-if="status" id="system-status-section" class="page dashboard-section">
-        <div class="section-heading"><div><h2>{{ tr("系统状态", "System Status") }}</h2></div><p>{{ tr("系统资源、持久化月流量与服务指标每两秒自动更新。", "System resources, persistent monthly traffic, and services update every two seconds.") }}</p></div>
-        <section class="system-status-card">
-          <div class="server-status-body">
-            <div class="server-identity">
-              <div class="server-title">
-                <span class="server-dot" :class="{ danger: status.services.singBox !== 'active' }"
-                  :title="status.services.singBox === 'active' ? tr('服务运行正常', 'Service is healthy') : tr('服务运行异常', 'Service is unhealthy')"></span>
-                <span class="country-flag country-flag-fallback" role="img" :aria-label="countryCode ? `${countryCode} ${tr('国旗', 'flag')}` : tr('国家未知', 'Unknown country')" :title="countryCode || tr('国家未知', 'Unknown country')">{{ countryFlag }}</span>
-                <h3>{{ serverName || "J-UI" }}</h3>
+    <main class="workspace">
+      <div class="dashboard-grid">
+        <article class="card traffic-card" data-card="traffic-subscription">
+          <div class="card-head">
+            <div class="card-title">{{ tr("流量与订阅", "Traffic & Subscription") }}</div>
+            <div class="card-actions">
+              <button class="btn-text" type="button" title="校准流量" aria-label="校准流量" data-op="calibrate" @click="openTrafficCalibration"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-4"/><circle cx="12" cy="14" r="1"/></svg>{{ tr("校准", "Calibrate") }}</button>
+            </div>
+          </div>
+          <div class="card-body traffic-body">
+            <div class="traffic-ring-row">
+              <div class="ring-wrap" :title="trafficBreakdownTitle">
+                <svg class="flow-ring" viewBox="0 0 64 64" width="60" height="60" aria-hidden="true">
+                  <circle class="ring-track" cx="32" cy="32" r="26" />
+                  <circle class="ring-fill" :class="{ warn: trafficQuotaPercent >= 80 && trafficQuotaPercent < 95, err: trafficQuotaPercent >= 95 }" cx="32" cy="32" r="26" pathLength="100" :stroke-dasharray="`${cycleQuotaBytes > 0 ? Math.min(100, trafficQuotaPercent) : 0} 100`" />
+                </svg>
+                <span class="ring-label num" :class="{ warn: trafficQuotaPercent >= 80 && trafficQuotaPercent < 95, err: trafficQuotaPercent >= 95 }">{{ cycleQuotaBytes > 0 ? `${Math.round(trafficQuotaPercent)}%` : "—" }}</span>
               </div>
-              <div class="address-block">
-                <div data-testid="public-address" class="address-values" :class="{ blurred: publicAddressBlurred }">
-                  <strong v-for="address in publicAddresses" :key="address.label">{{ address.label }}: <span>{{ address.value }}</span></strong>
-                  <strong v-if="!publicAddresses.length">{{ tr("地址", "Address") }}: <span>{{ tr("未设置", "Not set") }}</span></strong>
+              <div class="traffic-summary">
+                <span class="traffic-label">{{ tr("本月流量", "Monthly Traffic") }}</span>
+                <div class="traffic-main-line"><strong class="traffic-used num">{{ bytes(cycleUsedBytes) }}</strong><span class="traffic-quota num">/ {{ cycleQuotaBytes > 0 ? bytes(cycleQuotaBytes) : "∞" }}</span></div>
+                <span class="traffic-meta num">{{ cycleQuotaBytes > 0 ? tr(`每月 ${status?.network.resetDay ?? 1} 日重置`, `Day ${status?.network.resetDay ?? 1} reset`) : tr("未设置配额", "No quota") }} · <span class="net-down">↓ {{ bytes(status?.network.downloadBytesPerSecond) }}/s</span> <span class="net-up">↑ {{ bytes(status?.network.uploadBytesPerSecond) }}/s</span></span>
+              </div>
+            </div>
+            <div class="sub-pills" role="tablist" aria-label="订阅客户端">
+              <button v-for="option in quickSubscribeOptions" :key="option.value" type="button" class="sub-pill" :class="{ active: quickSubscribeChoice === option.value }" :title="option.title || option.label" :aria-pressed="quickSubscribeChoice === option.value" :data-subscribe-choice="option.value" @click="selectQuickSubscribe(option.value)">{{ option.label }}</button>
+            </div>
+            <div class="subscription-actions">
+              <button class="btn-primary sub-copy-btn" type="button" :disabled="!subscription" @click="copyQuickSubscription"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>{{ tr("复制订阅", "Copy Subscription") }}</button>
+              <button class="btn-text" type="button" title="扫码导入" aria-label="扫码导入" data-op="qr" :disabled="!subscription" @click="showQuickSubscriptionQR"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zm4 4h3v3h-3zm-4 0h1v3h-1z"/></svg>{{ tr("扫码", "QR") }}</button>
+              <button class="btn-text" type="button" title="Clash YAML 预览" aria-label="Clash YAML 预览" data-op="preview" @click="openPreviewModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 6-6 6 6 6M16 6l6 6-6 6"/><path d="m14 4-4 16"/></svg>{{ tr("YAML", "YAML") }}</button>
+              <button class="btn-text" type="button" title="重置订阅密钥" aria-label="重置订阅密钥" data-op="reset-token" @click="resetToken"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 8.8-8.8M16 7l3 3M13 10l2 2"/></svg>{{ tr("重置密钥", "Reset Key") }}</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card nodes-card" data-card="my-nodes">
+          <div class="card-head">
+            <div class="card-title">{{ tr("我的节点", "My Nodes") }} <span class="count-badge num">{{ enabledNodeCount }} / {{ nodes.length }}</span></div>
+            <div class="card-actions">
+              <button class="btn-text" type="button" title="一键创建常用节点" aria-label="一键创建常用节点" data-op="common-nodes" @click="openCommonNodes"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>{{ tr("一键常用", "Quick Set") }}</button>
+              <button class="btn-icon" type="button" title="新建节点" aria-label="新建节点" data-op="new-node" @click="openCreateNode"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+          </div>
+          <div v-if="!regularNodes.length" class="card-body nodes-empty">
+            <button class="btn-primary" type="button" @click="openCommonNodes">{{ tr("一键创建常用节点", "Create Common Nodes") }}</button>
+            <p class="nodes-empty-hint">{{ tr("默认生成 Reality 与 Hysteria2", "Creates Reality and Hysteria2") }}</p>
+          </div>
+          <div v-else class="node-list scroll-list">
+            <div v-for="node in regularNodes" :key="node.id" class="node-row">
+              <div class="node-main">
+                <span class="status-dot" :class="{ err: node.enabled && node.status === 'faulted', wait: !node.enabled }"></span>
+                <CountryFlag :code="countryCode" />
+                <div class="node-copy">
+                  <span class="row-name" :title="node.name">{{ node.name }}</span>
+                  <span class="node-proto">{{ protocolLabel(node.protocol) }} · :{{ node.port }}</span>
                 </div>
-                <button class="address-visibility" type="button"
-                  :aria-label="publicAddressBlurred ? tr('显示 IP 地址', 'Show IP addresses') : tr('模糊 IP 地址', 'Blur IP addresses')"
-                  :title="publicAddressBlurred ? tr('显示 IP 地址', 'Show IP addresses') : tr('模糊 IP 地址', 'Blur IP addresses')"
-                  @click="togglePublicAddressVisibility">
-                  <svg aria-hidden="true" viewBox="0 0 24 24">
-                    <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/>
-                    <circle cx="12" cy="12" r="2.5"/>
-                    <path v-if="publicAddressBlurred" d="m4 4 16 16"/>
-                  </svg>
-                </button>
+                <span v-if="node.outboundId" class="node-exit-dot" title="静态出口"></span>
               </div>
-              <dl class="server-facts">
-                <div><dt>{{ tr("在线节点", "Online Nodes") }}</dt><dd>{{ status.nodes.enabled }} / {{ status.nodes.total }} · {{ status.nodes.faulted }} {{ tr("个异常", "faulted") }}</dd></div>
-                <div><dt>{{ tr("运行时间", "Uptime") }}</dt><dd>{{ uptime(status.uptimeSeconds) }}</dd></div>
-                <div><dt>{{ tr("系统负载", "System Load") }}</dt><dd>{{ status.load.map(v => v.toFixed(2)).join(" / ") }}</dd></div>
-                <div><dt>{{ tr("系统", "System") }}</dt><dd>{{ systemInfo.os || "Linux" }} · {{ systemInfo.arch || "—" }}</dd></div>
-                <div><dt>sing-box</dt><dd>{{ status.services.singBox }} · {{ status.services.singBoxVersion }}</dd></div>
-                <div><dt>{{ tr("配置版本", "Config Version") }}</dt><dd>#{{ status.services.configVersion }}</dd></div>
-                <div><dt>{{ tr("出站策略", "Outbound Strategy") }}</dt><dd>{{ outboundStrategyLabel(status.services.outboundStrategy) }}</dd></div>
-                <div><dt>{{ tr("主网卡", "Primary Interface") }}</dt><dd>{{ status.network.interface || "—" }}</dd></div>
-              </dl>
+              <div class="row-actions node-actions">
+                <button class="switch node-switch" type="button" role="switch" :aria-checked="node.enabled" :aria-label="`${node.enabled ? tr('停用', 'Disable') : tr('启用', 'Enable')} ${node.name}`" @click="toggleNode(node)"></button>
+                <button class="btn-icon" type="button" title="复制节点链接" :aria-label="`复制节点 ${node.name}`" @click="shareNode(node)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                <button class="btn-icon" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="editNode(node)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+                <button class="btn-icon btn-icon-danger" type="button" title="删除节点" :aria-label="`删除节点 ${node.name}`" @click="deleteNode(node)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg></button>
+              </div>
+            </div>
+          </div>
+          <div class="card-footer nodes-footer" data-testid="nodes-footer">
+            <span class="card-footer-sum">{{ nodesFooterSummary }}</span>
+            <span class="card-footer-meta num">{{ nodesFooterMeta }}</span>
+          </div>
+        </article>
+
+        <article class="card fleet-card" data-card="servers">
+          <div class="card-head">
+            <div class="card-title">{{ tr("服务器机群", "Server Fleet") }} <span class="count-badge num">{{ remoteOnlineCount + 1 }} {{ tr("台在线", "online") }}</span></div>
+            <div class="card-actions">
+              <button class="btn-icon" type="button" title="添加服务器" aria-label="添加服务器" data-op="add-server" @click="openCreateServerModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+          </div>
+          <div class="fleet-table">
+            <div class="fleet-list scroll-list">
+              <div class="fleet-head" aria-hidden="true">
+                <span>{{ tr("状态 / 服务器", "Status / Server") }}</span>
+                <span>CPU</span>
+                <span>{{ tr("内存", "Memory") }}</span>
+                <span>{{ tr("月流量", "Traffic") }}</span>
+                <span>{{ tr("到期", "Expiry") }}</span>
+                <span>{{ tr("操作", "Actions") }}</span>
+              </div>
+              <div class="fleet-row" data-server="local">
+                <div class="fleet-main">
+                  <span class="status-dot" :class="{ err: status?.services.singBox !== 'active' }"></span>
+                  <CountryFlag :code="countryCode" />
+                  <span class="row-name" :title="serverName || 'J-UI'">{{ serverName || "J-UI" }}</span>
+                  <span class="role-tag">{{ tr("主控", "Hub") }}</span>
+                </div>
+                <div class="mini-metric" :title="`CPU ${(status?.cpuPercent ?? 0).toFixed(1)}%`">
+                  <div class="mini-head"><span class="mini-mobile-label">CPU</span><b class="num">{{ (status?.cpuPercent ?? 0).toFixed(0) }}%</b></div>
+                  <div class="bar-track"><div class="bar-fill" :style="{ width: Math.min(100, status?.cpuPercent ?? 0) + '%' }"></div></div>
+                </div>
+                <div class="mini-metric" :title="`${tr('内存', 'Mem')} ${bytes(status?.memory.usedBytes)} / ${bytes(status?.memory.totalBytes)}`">
+                  <div class="mini-head"><span class="mini-mobile-label">{{ tr("内存", "Mem") }}</span><b class="num">{{ (status?.memory.percent ?? 0).toFixed(0) }}%</b></div>
+                  <div class="bar-track"><div class="bar-fill ok" :style="{ width: Math.min(100, status?.memory.percent ?? 0) + '%' }"></div></div>
+                </div>
+                <div class="mini-metric" :title="trafficBreakdownTitle">
+                  <div class="mini-head"><span class="mini-mobile-label">{{ tr("流量", "Traffic") }}</span><b class="num">{{ bytes(cycleUsedBytes) }} / {{ cycleQuotaBytes > 0 ? bytes(cycleQuotaBytes) : "∞" }}</b></div>
+                  <div class="bar-track"><div class="bar-fill" :style="{ width: cycleQuotaBytes > 0 ? Math.min(100, trafficQuotaPercent) + '%' : '0%' }"></div></div>
+                </div>
+                <span class="expiry-text">{{ tr("本机", "Local") }}</span>
+                <div class="row-actions">
+                  <button class="btn-text" type="button" title="校准流量" aria-label="校准流量" @click="openTrafficCalibration"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-4"/><circle cx="12" cy="14" r="1"/></svg>{{ tr("校准", "Calibrate") }}</button>
+                </div>
+              </div>
+              <div v-for="server in fleetServers" :key="server.id" class="fleet-row" :class="{ 'is-offline': server.state === 'offline' }" :data-server="server.id">
+                <div class="fleet-main">
+                  <span class="status-dot" :class="{ err: server.state === 'offline', warn: server.state === 'waiting' }" :title="server.state"></span>
+                  <CountryFlag :code="server.countryCode" />
+                  <span class="row-name" :title="server.name">{{ server.name }}</span>
+                  <span v-if="server.role" class="role-tag" :title="server.role">{{ server.role }}</span>
+                </div>
+                <div class="mini-metric" :title="`CPU ${(server.runtime?.cpuPercent ?? 0).toFixed(1)}%`">
+                  <div class="mini-head"><span class="mini-mobile-label">CPU</span><b class="num">{{ (server.runtime?.cpuPercent ?? 0).toFixed(0) }}%</b></div>
+                  <div class="bar-track"><div class="bar-fill" :style="{ width: Math.min(100, server.runtime?.cpuPercent ?? 0) + '%' }"></div></div>
+                </div>
+                <div class="mini-metric" :title="`${tr('内存', 'Mem')} ${bytes(server.runtime?.memory.usedBytes)} / ${bytes(server.runtime?.memory.totalBytes)}`">
+                  <div class="mini-head"><span class="mini-mobile-label">{{ tr("内存", "Mem") }}</span><b class="num">{{ (server.runtime?.memory.percent ?? 0).toFixed(0) }}%</b></div>
+                  <div class="bar-track"><div class="bar-fill ok" :style="{ width: Math.min(100, server.runtime?.memory.percent ?? 0) + '%' }"></div></div>
+                </div>
+                <div class="mini-metric" :title="fleetServerTraffic(server)">
+                  <div class="mini-head"><span class="mini-mobile-label">{{ tr("流量", "Traffic") }}</span><b class="num">{{ bytes(server.cycleUsedBytes) }} / {{ server.quotaBytes > 0 ? bytes(server.quotaBytes) : "∞" }}</b></div>
+                  <div class="bar-track"><div class="bar-fill" :style="{ width: serverTrafficPercent(server) + '%' }"></div></div>
+                </div>
+                <span class="expiry-text" :class="{ warn: server.daysUntilExpiry !== undefined && server.daysUntilExpiry !== null && server.daysUntilExpiry <= 14 && server.daysUntilExpiry > 3, danger: server.daysUntilExpiry !== undefined && server.daysUntilExpiry !== null && server.daysUntilExpiry <= 3 }">{{ fleetServerExpiry(server) }}</span>
+                <div class="row-actions">
+                  <button class="btn-text" type="button" title="安装命令" :aria-label="`安装命令 ${server.name}`" @click="openFleetServerAction(server, 'install')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>{{ tr("安装命令", "Install") }}</button>
+                  <button class="btn-icon" type="button" title="编辑服务器" :aria-label="`编辑服务器 ${server.name}`" @click="openEditServerModal(server)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+                  <button class="btn-icon btn-icon-danger" type="button" title="删除服务器" :aria-label="`删除服务器 ${server.name}`" @click="deleteServerConfirm(server)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg></button>
+                </div>
+              </div>
+              <div v-if="!fleetServers.length" class="empty-line">{{ tr("尚未接入远程服务器", "No remote servers yet") }}</div>
+            </div>
+          </div>
+          <div class="fleet-footer" data-testid="fleet-footer">
+            <span class="fleet-footer-sum num">
+              {{ tr("合计", "Total") }} {{ fleetServers.length + 1 }} {{ tr("台", "servers") }} · {{ tr("总流量", "Traffic") }} {{ bytes(fleetTotalUsedBytes) }}{{ fleetTotalQuotaBytes > 0 ? ` / ${bytes(fleetTotalQuotaBytes)}` : "" }}<template v-if="fleetNearestExpiryDays !== null"> · {{ fleetNearestExpiryDays < 0 ? tr(`已过期 ${Math.abs(fleetNearestExpiryDays)} 天`, `Expired ${Math.abs(fleetNearestExpiryDays)}d`) : tr(`最近到期 ${fleetNearestExpiryDays} 天`, `Nearest expiry ${fleetNearestExpiryDays}d`) }}</template>
+            </span>
+            <span class="fleet-footer-net num"><span class="net-down">↓ {{ bytes(fleetTotalDownloadRate) }}/s</span> · <span class="net-up">↑ {{ bytes(fleetTotalUploadRate) }}/s</span></span>
+          </div>
+        </article>
+
+        <article class="card monitors-card" data-card="heartbeats">
+          <div class="card-head">
+            <div class="card-title">
+              {{ tr("业务心跳", "Service Heartbeats") }}
+              <span class="count-badge num">{{ upMonitorCount }} {{ tr("正常", "up") }}</span>
+              <span v-if="abnormalMonitors.length" class="count-badge err num">{{ abnormalMonitors.length }} {{ tr("异常", "down") }}</span>
+            </div>
+            <div class="card-actions">
+              <button class="btn-icon" type="button" title="全部重测" aria-label="全部重测" data-op="recheck-all" :disabled="recheckingAll" @click="recheckAllMonitors"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+              <button class="btn-icon" type="button" title="添加监控" aria-label="添加监控" data-op="add-monitor" @click="openCreateMonitorModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+          </div>
+          <div class="monitor-list scroll-list">
+            <div v-if="!fleetMonitors.length" class="empty-line">{{ tr("暂无业务心跳监控", "No heartbeats yet") }}</div>
+            <div v-for="monitor in sortedMonitors" :key="monitor.id" class="monitor-row" :class="{ 'is-down': monitor.lastStatus === 'down' || monitor.lastStatus === 'degraded' }" :data-monitor-id="monitor.id">
+              <div class="monitor-main">
+                <span class="status-dot" :class="{ err: monitor.lastStatus === 'down', warn: monitor.lastStatus === 'degraded' || monitor.lastStatus === 'unknown' }"></span>
+                <div class="monitor-copy">
+                  <span class="row-name" :title="monitor.name">{{ monitor.name }}</span>
+                  <span class="monitor-tags"><span class="monitor-tag">{{ monitorKindTag(monitor) }}</span><span class="monitor-tag">{{ monitorServerLabelFor(monitor) }}</span></span>
+                </div>
+              </div>
+              <span class="monitor-meta num" :class="{ err: monitor.lastStatus === 'down', warn: monitor.lastStatus !== 'down' && monitor.lastLatencyMs >= 500 }" :title="monitorHomeStatus(monitor)">{{ monitorRowStatus(monitor) }}</span>
+              <div class="row-actions">
+                <button class="btn-icon" type="button" title="立即检测" aria-label="立即检测" :disabled="checkingMonitorId === monitor.id" @click="checkOverviewMonitor(monitor)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+                <button class="btn-icon" type="button" title="编辑监控" aria-label="编辑监控" @click="openEditMonitorModal(monitor)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+                <button class="btn-icon btn-icon-danger" type="button" title="删除监控" aria-label="删除监控" @click="deleteMonitorConfirm(monitor)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg></button>
+              </div>
+            </div>
+          </div>
+          <div class="card-footer monitors-footer" data-testid="monitors-footer">
+            <span class="card-footer-sum">{{ monitorsFooterSummary }}</span>
+            <span class="card-footer-meta num">{{ monitorsAverageLatency !== null ? tr(`均延 ${monitorsAverageLatency} ms`, `Avg ${monitorsAverageLatency} ms`) : "—" }}</span>
+          </div>
+        </article>
+
+        <article class="card routing-card" data-card="routing">
+          <div class="card-head">
+            <div class="card-title">{{ tr("分流与出口", "Routing & Exits") }}</div>
+          </div>
+          <div class="routing-body">
+            <div class="routing-tabs" role="tablist" aria-label="网络分流与出口">
+              <button type="button" role="tab" data-routing-tab="rules" :aria-selected="routingTab === 'rules'" :class="{ active: routingTab === 'rules' }" @click="routingTab = 'rules'">{{ tr("分流规则", "Routing") }}</button>
+              <button type="button" role="tab" data-routing-tab="proxy" :aria-selected="routingTab === 'proxy'" :class="{ active: routingTab === 'proxy' }" @click="routingTab = 'proxy'">{{ tr("住宅出口", "Residential") }} <span class="tab-count num">{{ temporaryNodes.length }}</span></button>
+              <button type="button" role="tab" data-routing-tab="landing" :aria-selected="routingTab === 'landing'" :class="{ active: routingTab === 'landing' }" @click="routingTab = 'landing'">{{ tr("AI 落地", "AI Landing") }}</button>
             </div>
 
-            <div class="resource-panel">
-              <div class="resource-row">
-                <div><span>CPU <small>{{ tr("当前系统处理器占用", "Current processor usage") }}</small></span><strong>{{ status.cpuPercent.toFixed(1) }}%</strong></div>
-                <progress class="bar" max="100" :value="status.cpuPercent"></progress>
+            <div v-if="routingTab === 'rules'" class="routing-view rules-view">
+              <div class="routing-row">
+                <span class="routing-label">{{ tr("出站 IP", "Outbound IP") }}</span>
+                <div class="segmented outbound-segmented" role="group" :aria-label="tr('原生出站 IP 策略', 'Outbound IP Strategy')">
+                  <button v-for="option in outboundQuickOptions" :key="option.value" type="button" class="segmented-button" :class="{ active: outboundStrategy === option.value }" :aria-pressed="outboundStrategy === option.value" :data-strategy="option.value" @click="setQuickOutboundStrategy(option.value)">{{ option.label }}</button>
+                </div>
               </div>
-              <div class="resource-row">
-                <div><span>{{ tr("内存", "Memory") }} <small>{{ bytes(status.memory.usedBytes) }} / {{ bytes(status.memory.totalBytes) }}</small></span><strong>{{ status.memory.percent.toFixed(1) }}%</strong></div>
-                <progress class="bar memory-bar" max="100" :value="status.memory.percent"></progress>
+              <div class="routing-row">
+                <span class="routing-label" title="阻断代理通道 UDP 443 避免卡顿">{{ tr("拦截 QUIC", "Block QUIC") }}</span>
+                <button class="switch quic-switch" type="button" role="switch" :aria-checked="subscriptionRules.blockQuic" :aria-label="tr('拦截代理通道 QUIC', 'Block proxy QUIC')" title="拦截代理通道 QUIC (UDP 443)" data-op="quic-switch" @click="toggleQuicBlock"></button>
               </div>
-              <div class="resource-row">
-                <div><span>{{ tr("磁盘", "Disk") }} <small>{{ bytes(status.disk.usedBytes) }} / {{ bytes(status.disk.totalBytes) }}</small></span><strong>{{ status.disk.percent.toFixed(1) }}%</strong></div>
-                <progress class="bar disk-bar" max="100" :value="status.disk.percent"></progress>
-              </div>
-              <div class="resource-row traffic-row">
-                <div>
-                  <span>{{ tr("本月流量", "Monthly Traffic") }} <small>{{ trafficSummaryDetail }}</small></span>
-                  <div class="traffic-row-actions">
-                    <strong>{{ trafficUsageHeadline }}</strong>
-                    <button class="ghost traffic-calibrate-button" type="button" @click="openTrafficCalibration">{{ tr("校准", "Calibrate") }}</button>
+              <p v-if="rulesError" class="alert error">{{ rulesError }}</p>
+              <form class="input-group domain-input-group" @submit.prevent="addQuickDomain('direct')">
+                <label class="sr-only" for="quick-domain-input">{{ tr("输入网站域名", "Website domain") }}</label>
+                <input id="quick-domain-input" v-model="quickDomain" class="text-input" type="text" autocomplete="off" spellcheck="false" :placeholder="tr('输入域名（如 claude.ai）', 'Domain (e.g. claude.ai)')">
+                <button class="btn-soft btn-sm" type="button" @click="addQuickDomain('direct')">{{ tr("直连", "Direct") }}</button>
+                <button class="btn-soft btn-sm" type="button" @click="addQuickDomain('proxy')">{{ tr("代理", "Proxy") }}</button>
+              </form>
+              <div class="rules-list scroll-list">
+                <div class="rule-group">
+                  <div class="rule-group-head">
+                    <span>{{ tr("强制直连", "Direct") }} ({{ directCustomDomains.length }})</span>
+                    <button class="btn-icon" type="button" title="批量编辑规则" aria-label="批量编辑规则" data-op="bulk-rules" @click="openBulkRulesModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+                  </div>
+                  <div class="chip-row compact-chips">
+                    <span v-if="!directCustomDomains.length" class="empty-line">—</span>
+                    <span v-for="domain in directCustomDomains" :key="'d:' + domain" class="rule-chip"><span class="dot-tag"></span>{{ domain }}<button type="button" :aria-label="`移除 ${domain}`" title="移除" @click="removeQuickDomain('direct', domain)">×</button></span>
                   </div>
                 </div>
-                <progress v-if="cycleQuotaBytes > 0" class="bar traffic-bar" :class="{ warn: trafficQuotaPercent >= 80 && trafficQuotaPercent < 95, danger: trafficQuotaPercent >= 95 }" max="100" :value="Math.min(100, trafficQuotaPercent)"></progress>
-              </div>
-              <div class="network-facts">
-                <div><span>↓ {{ tr("实时下载", "Download") }}</span><strong class="download-value">{{ bytes(status.network.downloadBytesPerSecond) }}/s</strong></div>
-                <div class="total-traffic">
-                  <span>{{ tr("本月流量 (入 | 出)", "Monthly (In | Out)") }}</span>
-                  <strong><b>{{ bytes(cycleRxBytes) }}</b><i>|</i><b>{{ bytes(cycleTxBytes) }}</b></strong>
+                <div class="rule-group">
+                  <div class="rule-group-head"><span>{{ tr("强制代理", "Proxy") }} ({{ proxyCustomDomains.length }})</span></div>
+                  <div class="chip-row compact-chips">
+                    <span v-if="!proxyCustomDomains.length" class="empty-line">—</span>
+                    <span v-for="domain in proxyCustomDomains" :key="'p:' + domain" class="rule-chip proxy"><span class="dot-tag"></span>{{ domain }}<button type="button" :aria-label="`移除 ${domain}`" title="移除" @click="removeQuickDomain('proxy', domain)">×</button></span>
+                  </div>
                 </div>
-                <div><span>↑ {{ tr("实时上传", "Upload") }}</span><strong class="upload-value">{{ bytes(status.network.uploadBytesPerSecond) }}/s</strong></div>
+              </div>
+            </div>
+
+            <div v-else-if="routingTab === 'proxy'" class="routing-view proxy-view">
+              <div class="sub-header">
+                <span class="sub-label">{{ tr("已绑定住宅出口", "Bound Static Exits") }} <span class="count-badge num">{{ temporaryNodes.length }}</span></span>
+                <button class="btn-text" type="button" data-op="add-residential" :disabled="!residentialEligibleNodes.length" @click="openResidentialModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>{{ tr("绑定住宅出口", "Bind Exit") }}</button>
+              </div>
+              <div v-if="!temporaryNodes.length" class="proxy-empty">
+                <p>{{ residentialEligibleNodes.length ? tr("将任意常规节点绑定至 SOCKS5 / HTTP 静态住宅代理，适合运营号独立出口。", "Bind any regular node to a SOCKS5 / HTTP static residential proxy for isolated exits.") : tr("请先在「我的节点」创建至少一个常规节点后再绑定。", "Create at least one regular node in My Nodes first.") }}</p>
+                <button class="btn-primary" type="button" :disabled="!residentialEligibleNodes.length" @click="openResidentialModal">{{ tr("绑定住宅出口", "Bind Residential Exit") }}</button>
+              </div>
+              <div v-else class="static-exit-list scroll-list">
+                <div v-for="node in temporaryNodes" :key="node.id" class="static-exit-row">
+                  <span class="status-dot" :class="{ err: residentialNodeFaulted(node) }"></span>
+                  <div class="static-exit-copy">
+                    <strong :title="node.name">{{ node.name }}</strong>
+                    <small>{{ outboundForNode(node)?.observedIp || "—" }} · {{ outboundGeoSubtitle(node) || "—" }} · :{{ node.port }}</small>
+                  </div>
+                  <div class="row-actions">
+                    <button v-if="node.outboundId" class="btn-icon" type="button" title="检测出口" aria-label="检测出口" :disabled="checkingOutboundId === node.outboundId" @click="checkOutbound(node.outboundId)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+                    <button class="btn-icon" type="button" title="复制节点链接" aria-label="复制节点链接" @click="copyTemporaryNode(node)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                    <button class="btn-icon btn-icon-danger" type="button" title="解绑并删除" aria-label="解绑并删除" @click="deleteTemporaryNode(node)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-else class="routing-view landing-view">
+              <div id="landing-section" class="landing-panel-wrap">
+                <LandingPanel class="panel" :language="language" :preview="systemInfo.demoPreview === true" />
               </div>
             </div>
           </div>
-        </section>
-      </div>
+        </article>
 
-      <div id="nodes-section" class="page">
-        <div class="section-heading"><div><h2>{{ tr("节点管理", "Node Management") }}</h2></div><div class="node-create-actions"><button class="primary compact" @click="openCommonNodes">{{ tr("一键创建常用节点", "Create Common Nodes") }}</button><button class="ghost compact" @click="openCreateNode">＋ {{ tr("自定义节点", "Custom Node") }}</button></div></div>
-        <section class="panel table-panel">
-          <div v-if="!regularNodes.length" class="empty"><strong>{{ tr("还没有节点", "No nodes yet") }}</strong><p>{{ tr("创建第一个节点后，配置会经过验证再安全加载。", "Your first node will be validated before its configuration is loaded safely.") }}</p></div>
-          <div v-for="node in regularNodes" :key="node.id" class="node-row">
-            <div><strong>{{ node.name }}</strong><small>{{ protocolLabel(node.protocol) }} · {{ node.listen }}:{{ node.port }} · {{ tr("出口", "Exit") }} {{ outbounds.find(item => item.id === node.outboundId)?.name ?? tr("VPS 原生", "Native VPS") }} · {{ node.listenerStatus === "listening" ? tr("端口已监听", "Listening") : tr("端口未监听", "Not listening") }}</small></div>
-            <div class="node-enable-control">
-              <span class="node-live-state" :class="{ faulted: node.enabled && node.status === 'faulted', muted: !node.enabled }">{{ nodeStateLabel(node) }}</span>
-              <button class="node-switch" type="button" role="switch" :aria-checked="node.enabled" :aria-label="`${node.enabled ? tr('停用', 'Disable') : tr('启用', 'Enable')} ${node.name}`" @click="toggleNode(node)"><span aria-hidden="true"></span></button>
-            </div>
-            <div class="row-actions"><button class="ghost" @click="editNode(node)">{{ tr("编辑", "Edit") }}</button><button class="ghost" @click="cloneNode(node)">{{ tr("复制", "Copy") }}</button><button class="danger-link" @click="deleteNode(node)">{{ tr("删除", "Delete") }}</button></div>
-          </div>
-        </section>
-      </div>
-
-      <div id="landing-section" class="page">
-        <div class="section-heading"><div><h2>{{ tr("配置落地机", "Landing Routing") }}</h2></div>
-          <button class="ghost compact" type="button" :aria-expanded="showLanding" @click="showLanding = !showLanding">{{ showLanding ? tr("收起", "Collapse") : tr("配置", "Configure") }}</button>
-        </div>
-        <LandingPanel v-if="showLanding" class="panel" :language="language" :preview="systemInfo.demoPreview === true" />
-      </div>
-
-      <div id="outbounds-section" class="page">
-        <div class="section-heading">
-          <div><h2>{{ tr("静态代理出口", "Static Proxy Exits") }}</h2></div>
-          <p>{{ tr("选择一个现有节点作为协议模板，绑定独立的 SOCKS5 / HTTP 上游代理并生成专用端口与节点链接。", "Use an existing node as a protocol template and bind a dedicated SOCKS5 or HTTP upstream proxy on its own port.") }}</p>
-        </div>
-        <form class="panel residential-builder" @submit.prevent="createResidentialNode">
-          <div class="form-grid residential-core-fields single-column">
-            <label>{{ tr("绑定当前节点", "Bind Existing Node") }}
-              <DropdownField v-model="residentialForm.nodeId" :options="residentialNodeOptions" :theme="theme" :language="language" menu-id="residential-node-menu" :placeholder="tr('请选择节点', 'Select a node')" required :trigger-label="tr('节点', 'node')" />
-              <small>{{ tr("Argo 使用固定 Tunnel 入口，不能复制为独立端口的静态代理节点。", "Argo uses a fixed Tunnel ingress and cannot be cloned as a dedicated-port static proxy node.") }}</small>
-            </label>
-          </div>
-          <div class="toolbar residential-toolbar">
-            <div>
-              <h3>{{ tr("配置上游代理", "Configure Upstream Proxy") }}</h3>
-              <p>{{ tr("填写正在运行的 SOCKS5 或 HTTP CONNECT 上游代理（支持静态住宅或专线代理），凭据会使用实例密钥加密存储。", "Enter a running SOCKS5 or HTTP CONNECT upstream proxy (such as a static residential or dedicated proxy). Credentials are encrypted with the instance key.") }}</p>
+        <article class="card network-trend-card" data-card="network-trend">
+          <div class="card-head">
+            <div class="card-title">{{ tr("实时网络趋势", "Live Network") }}</div>
+            <div class="trend-legend">
+              <span class="legend-item down"><i></i>{{ tr("下行", "Down") }}</span>
+              <span class="legend-item up"><i></i>{{ tr("上行", "Up") }}</span>
+              <span class="legend-peak num">{{ tr("峰值", "Peak") }} {{ bytes(networkTrend.peak) }}/s</span>
             </div>
           </div>
+          <div class="card-body trend-body">
+            <svg class="net-sparkline" viewBox="0 0 360 72" preserveAspectRatio="none" role="img" :aria-label="tr('实时网络速率趋势', 'Live network throughput trend')">
+              <g class="net-grid" aria-hidden="true">
+                <line x1="4" y1="20" x2="356" y2="20" />
+                <line x1="4" y1="38" x2="356" y2="38" />
+                <line x1="4" y1="56" x2="356" y2="56" />
+                <line class="baseline" x1="4" y1="66" x2="356" y2="66" />
+              </g>
+              <path class="net-area-down" :d="networkTrend.downArea" />
+              <path class="net-line-down" :d="networkTrend.downLine" />
+              <path class="net-line-up" :d="networkTrend.upLine" />
+              <circle class="net-dot-down" :cx="networkTrend.downLast.x" :cy="networkTrend.downLast.y" r="2.8" />
+              <circle class="net-dot-up" :cx="networkTrend.upLast.x" :cy="networkTrend.upLast.y" r="2.8" />
+            </svg>
+            <div class="io-split">
+              <div class="io-split-head">
+                <span class="io-item"><i class="rx"></i>{{ tr("入站", "In") }} <strong class="num">{{ bytes(cycleRxBytes) }}</strong></span>
+                <span class="io-item"><i class="tx"></i>{{ tr("出站", "Out") }} <strong class="num">{{ bytes(cycleTxBytes) }}</strong></span>
+                <span class="io-total num">{{ tr("累计", "Total") }} {{ bytes(allTimeTotalBytes) }}</span>
+              </div>
+              <div class="io-track" aria-hidden="true">
+                <span class="io-fill rx" :style="{ width: ioRxPercent + '%' }"></span>
+                <span class="io-fill tx" :style="{ width: ioTxPercent + '%' }"></span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card activity-card" data-card="activity">
+          <div class="card-head">
+            <div class="card-title">{{ tr("运行动态", "Activity") }}</div>
+            <div class="card-actions">
+              <span class="activity-version" :title="coreVersionLabel">{{ coreVersionLabel }}</span>
+              <button class="btn-icon" type="button" :title="tr('打开系统日志', 'Open logs')" :aria-label="tr('打开系统日志', 'Open logs')" data-op="logs" @click="loadLogs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg></button>
+            </div>
+          </div>
+          <div class="card-body activity-body">
+            <div v-for="row in activityRows" :key="row.id" class="activity-row" :class="`level-${row.level}`">
+              <span class="activity-dot" :class="row.level"></span>
+              <span class="activity-message" :title="row.title">{{ row.message }}</span>
+              <span class="activity-time num">{{ row.time }}</span>
+            </div>
+          </div>
+        </article>
+      </div>
+    </main>
+
+    <div class="toast-stack">
+      <p v-if="systemInfo.demoPreview" class="alert warning toast show" role="status">{{ tr("本地界面演示：节点和规则均为示例，操作不会应用到 VPS。", "Local UI preview: nodes and rules are samples. Changes do not reach a VPS.") }}</p>
+      <p v-if="session.defaultCredentials" class="alert warning default-password-warning toast show">{{ tr("当前密码为默认密码，请及时修改！", "The current password is the default password. Change it immediately!") }}</p>
+      <p v-if="error" class="alert error toast show" role="alert">{{ error }} <button class="btn-link danger-link" type="button" @click="retryRefresh">{{ tr("重试", "Retry") }}</button></p>
+      <p v-if="notice" class="alert success toast show" role="status">{{ notice }}</p>
+      <p v-if="eventsHealthKnown && !eventsConnected" class="alert warning toast show">{{ tr("实时状态连接已中断；当前指标可能已经过期。", "The live status connection was interrupted; displayed metrics may be stale.") }}</p>
+    </div>
+
+    <!-- Modals -->
+    <div v-if="showServerModal" class="modal-backdrop" @click.self="showServerModal = false">
+      <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="server-modal-title">
+        <div class="modal-head">
+          <h2 id="server-modal-title">{{ editingServerId ? tr("编辑服务器", "Edit Server") : tr("添加服务器", "Add Server") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="showServerModal = false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <p v-if="serverFormError" class="alert error">{{ serverFormError }}</p>
+        <form @submit.prevent="saveServerModal">
           <div class="form-grid">
+            <div class="field"><label for="server-name">{{ tr("名称", "Name") }}</label><input id="server-name" v-model.trim="serverForm.name" required maxlength="64" :placeholder="tr('如 Tokyo-Edge', 'e.g. Tokyo-Edge')"></div>
+            <div class="field"><label for="server-role">{{ tr("角色标签", "Role") }}</label><input id="server-role" v-model.trim="serverForm.role" maxlength="32" :placeholder="tr('如 应用 / 边缘节点', 'e.g. App / Edge')"></div>
+            <div class="field"><label for="server-country">{{ tr("国家 / 地区", "Country / Region") }}</label><DropdownField v-model="serverForm.countryCode" :options="countryOptions" :theme="theme" :language="language" input-id="server-country" menu-id="server-country-menu" :placeholder="tr('搜索国家或代码（如 AU）', 'Search country or code (e.g. AU)')" :trigger-label="tr('国家', 'country')" leading-flag searchable /></div>
+            <div class="field"><label for="server-host">{{ tr("主机地址", "Host") }}</label><input id="server-host" v-model.trim="serverForm.host" maxlength="253" placeholder="203.0.113.10"></div>
+            <div class="field"><label for="server-quota">{{ tr("月流量配额", "Monthly Quota") }} (GB)</label><input id="server-quota" v-model.number="serverForm.quotaGB" type="number" min="0" step="0.1"></div>
+            <div class="field"><label for="server-reset-day">{{ tr("账单重置日", "Reset Day") }} (1-28)</label><input id="server-reset-day" v-model.number="serverForm.resetDay" type="number" min="1" max="28" required></div>
+            <div class="field"><label for="server-expires">{{ tr("到期日", "Expiry Date") }}</label><input id="server-expires" v-model.trim="serverForm.expiresAt" type="date"></div>
+            <div class="field"><label for="server-billing">{{ tr("计费方式", "Billing Mode") }}</label>
+              <select id="server-billing" v-model="serverForm.billingMode">
+                <option value="bidirectional">{{ tr("双向合计", "Bidirectional") }}</option>
+                <option value="upload_only">{{ tr("仅出站上传", "Upload Only") }}</option>
+                <option value="max">{{ tr("取较大值", "Max of In / Out") }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="field"><label for="server-notes">{{ tr("备注", "Notes") }}</label><input id="server-notes" v-model.trim="serverForm.notes" maxlength="500"></div>
+          <div v-if="editingServerId" class="field"><label for="server-calibrated">{{ tr("校准当前周期已用", "Calibrate Current Used") }} (GB)</label><input id="server-calibrated" v-model.trim="serverForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空则保持当前累计值', 'Leave empty to keep current total')"></div>
+          <div class="modal-footer-actions">
+            <button v-if="editingServerId" class="btn-soft modal-secondary-left" type="button" @click="rotateServerToken">{{ tr("重置 Agent Token", "Reset Agent Token") }}</button>
+            <button class="btn-ghost" type="button" @click="showServerModal = false">{{ tr("取消", "Cancel") }}</button>
+            <button class="btn-primary" type="submit" :disabled="serverSaving">{{ serverSaving ? tr("保存中…", "Saving…") : tr("保存服务器", "Save Server") }}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="showInstallModal && installInfo" class="modal-backdrop" @click.self="showInstallModal = false">
+      <section class="modal modal-sm fleet-install-modal" role="dialog" aria-modal="true" aria-label="一键安装命令">
+        <div class="modal-head">
+          <h2>{{ tr("一键安装探针命令", "One-click Agent Install") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="showInstallModal = false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <p class="fleet-token-warning">{{ tr("在目标 VPS 以 sudo 执行以下命令。Token 仅展示这一次，关闭后无法再次查看；如遗失请在编辑服务器中重置 Token。", "Run this with sudo on the target VPS. The token is shown only once; reset it from Edit Server if lost.") }}</p>
+        <div class="code-box" data-testid="fleet-install-command">{{ installInfo.command }}</div>
+        <div class="modal-footer-actions">
+          <button class="btn-primary" type="button" @click="copyInstallCommand"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>{{ installCopied ? tr("已复制 ✓", "Copied ✓") : tr("复制命令", "Copy Command") }}</button>
+          <button class="btn-ghost" type="button" @click="showInstallModal = false">{{ tr("关闭", "Close") }}</button>
+        </div>
+      </section>
+    </div>
+
+    <div v-if="showMonitorModal" class="modal-backdrop" @click.self="showMonitorModal = false">
+      <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="monitor-modal-title">
+        <div class="modal-head">
+          <h2 id="monitor-modal-title">{{ editingMonitorId ? tr("编辑业务监控", "Edit Monitor") : tr("添加业务监控", "Add Monitor") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="showMonitorModal = false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <p v-if="monitorFormError" class="alert error">{{ monitorFormError }}</p>
+        <form @submit.prevent="saveMonitorModal">
+          <div class="form-grid">
+            <div class="field"><label for="monitor-name">{{ tr("名称", "Name") }}</label><input id="monitor-name" v-model.trim="monitorForm.name" required maxlength="64" :placeholder="tr('如 官网 HTTPS / 核心服务', 'e.g. Website HTTPS / Core Service')"></div>
+            <div class="field"><label for="monitor-server">{{ tr("所属节点", "Server") }}</label>
+              <select id="monitor-server" v-model.number="monitorForm.serverId">
+                <option :value="0">{{ tr("本机主控", "Local Hub") }}</option>
+                <option v-for="server in fleetServers" :key="server.id" :value="server.id">{{ server.name }}</option>
+              </select>
+            </div>
+            <div class="field"><label for="monitor-kind">{{ tr("类型", "Kind") }}</label>
+              <select id="monitor-kind" v-model="monitorForm.kind">
+                <option value="http">HTTP / HTTPS</option>
+                <option value="tcp">TCP</option>
+                <option value="systemd">systemd</option>
+              </select>
+            </div>
+            <div class="field"><label for="monitor-target">{{ tr("目标", "Target") }}</label><input id="monitor-target" v-model.trim="monitorForm.target" required :placeholder="monitorForm.kind === 'http' ? 'https://example.com' : monitorForm.kind === 'tcp' ? 'host:port' : 'nginx.service'"></div>
+            <div v-if="monitorForm.kind === 'http'" class="field"><label for="monitor-expected">{{ tr("期望状态码 (0 接受 200-399)", "Expected Status (0 = 200-399)") }}</label><input id="monitor-expected" v-model.number="monitorForm.expectedStatus" type="number" min="0" max="599"></div>
+            <div class="field"><label for="monitor-interval">{{ tr("检测间隔", "Interval") }} (s, 30-3600)</label><input id="monitor-interval" v-model.number="monitorForm.intervalSec" type="number" min="30" max="3600" required></div>
+            <div class="field"><label for="monitor-timeout">{{ tr("超时", "Timeout") }} (s, 2-30)</label><input id="monitor-timeout" v-model.number="monitorForm.timeoutSec" type="number" min="2" max="30" required></div>
+          </div>
+          <label class="toggle-row"><input v-model="monitorForm.enabled" type="checkbox"><span><strong>{{ tr("启用自动检测", "Enable scheduled checks") }}</strong></span></label>
+          <div class="modal-footer-actions">
+            <button class="btn-primary" type="submit" :disabled="monitorSaving">{{ monitorSaving ? tr("保存中…", "Saving…") : tr("保存业务监控", "Save Monitor") }}</button>
+            <button class="btn-ghost" type="button" @click="showMonitorModal = false">{{ tr("取消", "Cancel") }}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="activeModal === 'qr'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-qr" role="dialog" aria-modal="true" aria-label="订阅二维码">
+        <div class="modal-head">
+          <h2>{{ tr("手机扫码一键导入", "Scan to Import") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div class="qr-format-tabs">
+          <button v-for="profile in subscriptionProfiles" :key="profile.format" type="button" :class="{ active: qrSubscriptionFormat === profile.format }" @click="qrSubscriptionFormat = profile.format">{{ profile.label }}</button>
+        </div>
+        <div v-if="subscription" class="qr-code-surface qr-modal-surface">
+          <QrcodeVue :value="subscriptionURL(qrSubscriptionFormat)" :size="196" level="M" render-as="svg" background="#ffffff" foreground="#111827"/>
+        </div>
+        <button class="btn-primary qr-copy-btn" type="button" :disabled="!subscription" @click="copySubscription(qrSubscriptionFormat)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>{{ tr("复制订阅链接", "Copy Subscription Link") }}</button>
+      </section>
+    </div>
+
+    <div v-if="activeModal === 'preview'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-lg preview-modal" role="dialog" aria-modal="true" aria-label="Clash 实时预览">
+        <div class="modal-head">
+          <h2>{{ tr("Clash 实时预览", "Live Clash Preview") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div class="preview-head-tools">
+          <div class="clash-profile-tabs preview-profile-tabs">
+            <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="switchClashPreviewProfile('split')">{{ tr("智能分流", "Anti-leak Split") }}</button>
+            <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="switchClashPreviewProfile('global')">{{ tr("全局极简", "Minimal Global") }}</button>
+          </div>
+          <div class="row-actions preview-actions">
+            <button class="btn-soft" type="button" :disabled="clashPreviewLoading" @click="loadClashPreview(clashSubscriptionProfile)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>{{ tr("刷新", "Refresh") }}</button>
+            <button class="btn-soft" type="button" :disabled="!clashPreviewContent" @click="copyClashPreview"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>{{ clashPreviewCopied ? tr("已复制 ✓", "Copied ✓") : tr("复制 YAML", "Copy YAML") }}</button>
+          </div>
+        </div>
+        <p v-if="clashPreviewError" class="alert error">{{ clashPreviewError }}</p>
+        <pre class="logs preview-yaml">{{ clashPreviewLoading ? tr("正在生成预览…", "Loading preview…") : (clashPreviewContent || tr("暂无可预览节点", "No exportable nodes")) }}</pre>
+      </section>
+    </div>
+
+    <div v-if="activeModal === 'calibrate'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-sm" role="dialog" aria-modal="true" aria-label="校准本月流量配额">
+        <div class="modal-head">
+          <h2>{{ tr("校准本月流量配额", "Calibrate Traffic Quota") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div class="field">
+          <label for="calibrate-target">{{ tr("校准对象", "Target") }}</label>
+          <select id="calibrate-target" v-model="calibrateTarget" class="text-input" @change="applyCalibrateTarget">
+            <option value="local">{{ tr("本机主控", "Local Hub") }}</option>
+            <option v-for="server in fleetServers" :key="server.id" :value="String(server.id)">{{ server.name }}</option>
+          </select>
+        </div>
+        <p v-if="trafficError" class="alert error">{{ trafficError }}</p>
+        <form class="calibrate-form" @submit.prevent="submitCalibration">
+          <div class="form-grid">
+            <div class="field"><label for="calibrate-quota">{{ tr("月总配额", "Monthly Quota") }} (GB)</label><input id="calibrate-quota" v-model.number="trafficForm.quotaGB" type="number" min="0" step="0.1" required></div>
+            <div class="field"><label for="calibrate-reset-day">{{ tr("每月重置日", "Reset Day") }} (1-28)</label><input id="calibrate-reset-day" v-model.number="trafficForm.resetDay" type="number" min="1" max="28" required></div>
+            <div class="field"><label for="calibrate-billing">{{ tr("计费方向", "Billing Mode") }}</label>
+              <select id="calibrate-billing" v-model="trafficForm.billingMode" class="text-input">
+                <option value="bidirectional">{{ tr("双向合计", "Bidirectional") }}</option>
+                <option value="upload_only">{{ tr("仅出站上传", "Upload Only") }}</option>
+                <option value="max">{{ tr("取较大值", "Max of In / Out") }}</option>
+              </select>
+            </div>
+            <div class="field"><label for="calibrate-used">{{ tr("当前已用同步", "Current Used") }} (GB)</label><input id="calibrate-used" v-model.trim="trafficForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空保持累计', 'Leave empty to keep')"></div>
+          </div>
+          <div class="modal-footer-actions">
+            <button class="btn-primary" type="submit" :disabled="trafficSaving">{{ trafficSaving ? tr("保存中…", "Saving…") : tr("保存校准", "Save Calibration") }}</button>
+            <button class="btn-ghost" type="button" @click="closeModal">{{ tr("取消", "Cancel") }}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="activeModal === 'residential'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-sm residential-modal" role="dialog" aria-modal="true" aria-label="绑定住宅出口">
+        <div class="modal-head">
+          <h2>{{ tr("绑定住宅出口", "Bind Residential Exit") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <form class="proxy-form" @submit.prevent="createResidentialNode">
+          <div class="field">
+            <label>{{ tr("绑定当前节点", "Bind Node") }}</label>
+            <DropdownField v-model="residentialForm.nodeId" :options="residentialNodeOptions" :theme="theme" :language="language" menu-id="residential-node-menu" :placeholder="tr('请选择节点', 'Select a node')" required :trigger-label="tr('节点', 'node')" />
+          </div>
+          <div class="form-grid proxy-form-grid">
             <label>{{ tr("代理类型", "Proxy Type") }}
               <DropdownField :model-value="residentialForm.type" :options="proxyTypeOptions" :theme="theme" :language="language" menu-id="manual-proxy-type-menu" :trigger-label="tr('代理类型', 'proxy type')" @update:model-value="changeManualProxyType" />
             </label>
-            <label>{{ tr("代理 IP / 域名", "Proxy IP / Domain") }}<input v-model.trim="residentialForm.server" placeholder="198.51.100.10" required @blur="normalizeManualProxyEndpoint"></label>
             <label>{{ tr("代理端口", "Proxy Port") }}<input v-model.number="residentialForm.port" type="number" min="1" max="65535" required></label>
+            <label class="field-wide">{{ tr("代理 IP / 域名", "Proxy IP / Domain") }}<input v-model.trim="residentialForm.server" placeholder="198.51.100.10" required @blur="normalizeManualProxyEndpoint"></label>
             <label>{{ tr("用户名", "Username") }}<input v-model="residentialForm.username" autocomplete="off" :placeholder="tr('可选', 'Optional')"></label>
             <label>{{ tr("密码", "Password") }}<input v-model="residentialForm.password" type="password" autocomplete="new-password" :placeholder="tr('可选', 'Optional')"></label>
           </div>
-          <p class="security-note">{{ tr("创建前会通过该上游代理核验真实出口 IP；检测失败通常表示端口未开放或凭据错误。该代理永久绑定新建节点，故障时阻断流量，绝不回退到 VPS 原生出口。", "Before creation, J-UI verifies the real exit IP through this upstream. It is permanently bound to the new node and fails closed without falling back to the VPS native exit.") }}</p>
-
-          <div class="residential-submit-row">
-            <button class="primary compact residential-submit" type="submit" :disabled="residentialCreating || !residentialEligibleNodes.length">
-              {{ residentialCreating
-                ? tr("正在验证上游代理并创建节点…", "Verifying upstream proxy and creating node…")
-                : tr("创建静态代理节点", "Create Static Proxy Node") }}
-            </button>
-            <p v-if="residentialError" class="residential-form-error" role="alert">{{ residentialError }}</p>
+          <p v-if="residentialError" class="residential-form-error" role="alert">{{ residentialError }}</p>
+          <div class="modal-footer-actions">
+            <button class="btn-ghost" type="button" @click="closeModal">{{ tr("取消", "Cancel") }}</button>
+            <button class="btn-primary" type="submit" :disabled="residentialCreating || !residentialEligibleNodes.length">{{ residentialCreating ? tr("创建中…", "Creating…") : tr("创建静态代理节点", "Create Static Proxy Node") }}</button>
           </div>
         </form>
+      </section>
+    </div>
 
-        <section class="panel table-panel temporary-nodes-panel">
-          <div class="temporary-list-heading"><div><h3>{{ tr("已绑定静态代理节点", "Static Proxy Nodes") }}</h3></div><span>{{ temporaryNodes.length }} {{ tr("个", "") }}</span></div>
-          <div v-if="!temporaryNodes.length" class="empty"><strong>{{ tr("还没有静态代理节点", "No static proxy nodes") }}</strong><p>{{ tr("选择绑定节点并填写上游代理后，系统会自动分配独立端口并生成单节点链接。", "Choose a template node and upstream proxy to allocate a dedicated port and single-node link.") }}</p></div>
-          <div v-for="node in temporaryNodes" :key="node.id" class="temporary-node-row">
-            <div class="temporary-node-main">
-              <div class="temporary-node-title-line">
-                <strong>{{ node.name }}</strong>
-                <small>{{ protocolLabel(node.protocol) }} · :{{ node.port }} · {{ outboundForNode(node) ? `${outboundForNode(node)!.type.toUpperCase()} ${outboundForNode(node)!.server}:${outboundForNode(node)!.port}` : tr("静态代理", "Static proxy") }}</small>
+    <div v-if="activeModal === 'rulesBulk'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-md" role="dialog" aria-modal="true" aria-label="批量编辑分流规则">
+        <div class="modal-head">
+          <h2>{{ tr("批量编辑分流规则", "Bulk Edit Routing Rules") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <p v-if="rulesError" class="alert error">{{ rulesError }}</p>
+        <form @submit.prevent="saveSubscriptionRules">
+          <div class="form-grid">
+            <label class="field">{{ tr("强制直连（每行一个）", "Direct (one per line)") }}<textarea v-model="rulesForm.directText" rows="7" placeholder="example.cn"></textarea></label>
+            <label class="field">{{ tr("强制代理（每行一个）", "Proxy (one per line)") }}<textarea v-model="rulesForm.proxyText" rows="7" placeholder="claude.ai"></textarea></label>
+          </div>
+          <div class="modal-footer-actions">
+            <button class="btn-primary" type="submit" :disabled="rulesSaving">{{ rulesSaving ? tr("保存中…", "Saving…") : tr("保存规则", "Save Rules") }}</button>
+            <button class="btn-ghost" type="button" @click="closeModal">{{ tr("取消", "Cancel") }}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="activeModal === 'settings'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-lg settings-modal" role="dialog" aria-modal="true" aria-label="系统设置">
+        <div class="modal-head">
+          <h2>{{ tr("系统设置", "System Settings") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+      <div class="settings-layout">
+        <nav class="settings-nav" role="tablist" :aria-label="tr('系统设置分类', 'Settings categories')">
+          <button type="button" role="tab" data-category="basic" :aria-selected="settingsCategory === 'basic'" :class="{ active: settingsCategory === 'basic' }" @click="settingsCategory = 'basic'">{{ tr("基础信息", "General") }}</button>
+          <button type="button" role="tab" data-category="traffic" :aria-selected="settingsCategory === 'traffic'" :class="{ active: settingsCategory === 'traffic' }" @click="settingsCategory = 'traffic'">{{ tr("流量与出站", "Traffic & Outbound") }}</button>
+          <button type="button" role="tab" data-category="security" :aria-selected="settingsCategory === 'security'" :class="{ active: settingsCategory === 'security' }" @click="settingsCategory = 'security'">{{ tr("协议与安全", "Protocols & Security") }}</button>
+          <button type="button" role="tab" data-category="alerts" :aria-selected="settingsCategory === 'alerts'" :class="{ active: settingsCategory === 'alerts' }" @click="settingsCategory = 'alerts'">{{ tr("告警通知", "Alerts") }}</button>
+          <button type="button" role="tab" data-category="ops" :aria-selected="settingsCategory === 'ops'" :class="{ active: settingsCategory === 'ops' }" @click="settingsCategory = 'ops'">{{ tr("运维与更新", "Operations & Updates") }}</button>
+        </nav>
+        <div class="settings-content">
+          <section v-if="settingsCategory === 'basic'" class="settings-pane" data-pane="basic">
+            <h3>{{ tr("基础信息", "General") }}</h3>
+            <div class="settings-subsection account-country-subsection">
+              <h4 class="account-id-heading">{{ tr("账号 ID", "Account ID") }}：<strong>{{ session?.username }}</strong></h4>
+              <div class="settings-basic-top">
+                <div class="country-setting">
+                  <label><span>{{ tr("国家", "Country") }}</span><DropdownField v-model="countryCodeDraft" :options="countryOptions" :theme="theme" :language="language" menu-id="country-setting-menu" :trigger-label="tr('国家', 'country')" leading-flag searchable required @change="updateCountry" /></label>
+                </div>
+                <div class="settings-language">
+                  <span>{{ tr("界面语言", "Language") }}</span>
+                  <DropdownField :model-value="language" :options="languageOptions" :theme="theme" :language="language" menu-id="global-language-menu" :trigger-label="tr('语言', 'language')" @change="updateLanguage" />
+                </div>
               </div>
+              <p>{{ tr("国家根据公网 IP 自动识别，也可手动覆盖。", "Country is detected from public IP and can be overridden.") }}</p>
             </div>
-            <div class="temporary-proxy-ip" :class="{ faulted: residentialNodeFaulted(node) }">
-              <span>{{ tr("出口 IP", "Exit IP") }}</span>
-              <strong>{{ outboundForNode(node)?.observedIp || "—" }}</strong>
-              <small v-if="residentialNodeFaulted(node)">{{ outboundForNode(node)?.lastError }}</small>
-              <small v-else-if="outboundGeoSubtitle(node)" class="exit-geo">{{ outboundGeoSubtitle(node) }}</small>
-            </div>
-            <div class="temporary-countdown" :class="{ faulted: residentialNodeFaulted(node) }">
-              <span>{{ tr("出口状态", "Exit Status") }}</span>
-              <strong>{{ residentialNodeFaulted(node) ? tr("故障", "Faulted") : tr("正常", "Healthy") }}</strong>
-            </div>
-            <div class="row-actions">
-              <button v-if="node.outboundId" class="ghost" type="button" :disabled="checkingOutboundId === node.outboundId" @click="checkOutbound(node.outboundId)">{{ checkingOutboundId === node.outboundId ? tr("检测中…", "Checking…") : tr("检测", "Check") }}</button>
-              <button class="ghost" type="button" @click="copyTemporaryNode(node)">{{ tr("复制", "Copy") }}</button>
-              <button class="danger-link" type="button" @click="deleteTemporaryNode(node)">{{ tr("删除", "Delete") }}</button>
-            </div>
-          </div>
-        </section>
-      </div>
-
-    </section>
-    <button class="back-to-top" type="button" :aria-label="tr('返回顶部', 'Back to top')" :title="tr('返回顶部', 'Back to top')" @click="scrollToTop">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" />
-      </svg>
-    </button>
-  </div>
-
-  <div v-if="showSubscriptionLinks && subscription" class="modal-backdrop subscription-links-backdrop" @click.self="showSubscriptionLinks = false">
-    <section class="modal subscription-links-modal" role="dialog" aria-modal="true" aria-labelledby="subscription-links-title">
-      <div class="modal-head">
-        <div><h2 id="subscription-links-title">{{ tr("订阅链接", "Subscription Links") }}</h2></div>
-        <button class="header-button" type="button" @click="showSubscriptionLinks = false">{{ tr("关闭", "Close") }}</button>
-      </div>
-      <p>{{ tr("选择对应客户端的链接。所有链接共用当前 Token，重置后旧链接会立即失效。", "Choose the link for your client. All links share the current token; resetting it invalidates every old link immediately.") }}</p>
-      <div class="subscription-link-list">
-        <article v-for="profile in subscriptionProfiles" :key="profile.format" class="subscription-link-item">
-          <div><strong><span aria-hidden="true">{{ profile.icon }}</span>{{ profile.label }}</strong><small>{{ profile.description }}</small></div>
-          <div v-if="profile.format === 'clash'" class="clash-profile-tabs" :aria-label="tr('Clash 订阅模式', 'Clash subscription profile')">
-            <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="clashSubscriptionProfile = 'split'">{{ tr("智能分流防泄露", "Anti-leak Split") }}</button>
-            <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="clashSubscriptionProfile = 'global'">{{ tr("全局极简", "Minimal Global") }}</button>
-          </div>
-          <div class="copy-field"><code>{{ subscriptionURL(profile.format) }}</code><button type="button" :class="{ copied: copiedSubscriptionFormat === profile.format }" aria-live="polite" @click="copySubscription(profile.format)">{{ copiedSubscriptionFormat === profile.format ? tr("已复制 ✓", "Copied ✓") : tr("复制", "Copy") }}</button></div>
-        </article>
-      </div>
-      <div class="subscription-modal-footer">
-        <div class="subscription-utility-actions">
-          <button class="ghost" type="button" @click="openSubscriptionRules">{{ tr("自定义分流规则", "Custom Routing Rules") }}</button>
-          <button class="ghost" type="button" @click="openClashPreview">{{ tr("预览 Clash 配置", "Preview Clash YAML") }}</button>
-        </div>
-        <button class="danger-link subscription-reset-button" type="button" @click="resetToken">{{ tr("重置订阅 Token", "Reset Subscription Token") }}</button>
-      </div>
-    </section>
-  </div>
-
-  <div v-if="showSubscriptionRules" class="modal-backdrop rules-backdrop" @click.self="showSubscriptionRules = false">
-    <section class="modal rules-modal" role="dialog" aria-modal="true" aria-labelledby="subscription-rules-title">
-      <div class="modal-head">
-        <div><h2 id="subscription-rules-title">{{ tr("自定义 Clash 分流规则", "Custom Clash Routing Rules") }}</h2></div>
-        <button class="header-button" type="button" @click="showSubscriptionRules = false">{{ tr("关闭", "Close") }}</button>
-      </div>
-      <p>{{ tr("在此添加的域名会优先注入 Clash 智能分流规则，并自动同步至 Fake-IP 过滤与 DNS 策略。", "Domains added here take priority in Clash split routing and automatically sync to fake-ip-filter and nameserver-policy.") }}</p>
-      <p v-if="rulesError" class="alert error">{{ rulesError }}</p>
-      <form @submit.prevent="saveSubscriptionRules">
-        <label>{{ tr("强制直连域名（每行一个，如 example.cn）", "Force Direct Domains (one per line)") }}
-          <textarea v-model="rulesForm.directText" rows="5" placeholder="example.cn&#10;internal.company.com"></textarea>
-        </label>
-        <label>{{ tr("强制代理域名（每行一个，如 claude.ai）", "Force Proxy Domains (one per line)") }}
-          <textarea v-model="rulesForm.proxyText" rows="5" placeholder="claude.ai&#10;openai.com"></textarea>
-        </label>
-        <label class="toggle-row">
-          <input v-model="rulesForm.blockQuic" type="checkbox">
-          <span>
-            <strong>{{ tr("拦截代理通道 QUIC (UDP 443)", "Block QUIC (UDP 443) on proxy path") }}</strong>
-            <small>{{ tr("推荐开启：避免浏览器 QUIC 流量在部分网络下卡顿或绕过 TCP 分流，自动回退 HTTPS/TCP。", "Recommended: avoids QUIC stalls and falls back cleanly to TCP/HTTPS.") }}</small>
-          </span>
-        </label>
-        <div class="modal-footer-actions">
-          <button class="primary compact" type="submit" :disabled="rulesSaving">{{ rulesSaving ? tr("保存中…", "Saving…") : tr("保存规则", "Save Rules") }}</button>
-          <button class="header-button" type="button" @click="showSubscriptionRules = false">{{ tr("取消", "Cancel") }}</button>
-        </div>
-      </form>
-    </section>
-  </div>
-
-  <div v-if="showClashPreview" class="modal-backdrop preview-backdrop" @click.self="showClashPreview = false">
-    <section class="modal preview-modal" role="dialog" aria-modal="true" aria-labelledby="clash-preview-title">
-      <div class="modal-head">
-        <div><h2 id="clash-preview-title">{{ tr("Clash 订阅预览", "Clash Subscription Preview") }}</h2></div>
-        <div class="modal-head-actions">
-          <button class="ghost" type="button" :disabled="!clashPreviewContent" @click="copyClashPreview">{{ clashPreviewCopied ? tr("已复制 ✓", "Copied ✓") : tr("复制 YAML", "Copy YAML") }}</button>
-          <button class="header-button" type="button" @click="showClashPreview = false">{{ tr("关闭", "Close") }}</button>
-        </div>
-      </div>
-      <div class="clash-profile-tabs preview-profile-tabs">
-        <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="switchClashPreviewProfile('split')">{{ tr("智能分流防泄露", "Anti-leak Split") }}</button>
-        <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="switchClashPreviewProfile('global')">{{ tr("全局极简", "Minimal Global") }}</button>
-      </div>
-      <p v-if="clashPreviewError" class="alert error">{{ clashPreviewError }}</p>
-      <pre class="logs preview-yaml">{{ clashPreviewLoading ? tr("正在生成预览…", "Loading preview…") : (clashPreviewContent || tr("暂无可预览节点", "No exportable nodes")) }}</pre>
-    </section>
-  </div>
-
-  <div v-if="showTrafficModal" class="modal-backdrop traffic-backdrop" @click.self="showTrafficModal = false">
-    <section class="modal traffic-modal" role="dialog" aria-modal="true" aria-labelledby="traffic-modal-title">
-      <div class="modal-head">
-        <div><h2 id="traffic-modal-title">{{ tr("月流量统计与校准", "Monthly Traffic & Calibration") }}</h2></div>
-        <button class="header-button" type="button" @click="showTrafficModal = false">{{ tr("关闭", "Close") }}</button>
-      </div>
-      <p>{{ tr("J-UI 每分钟持久化记录主网卡增量，重启 VPS 不会清零。你也可以填入服务商后台当前已用流量（GB）一次性校准本周期基线。", "J-UI persists primary interface deltas every minute so reboots never reset counters. Enter your provider's current cycle usage (GB) to calibrate this cycle.") }}</p>
-      <p v-if="trafficError" class="alert error">{{ trafficError }}</p>
-      <form @submit.prevent="saveTrafficSettings">
-        <div class="form-grid">
-          <label>{{ tr("账单重置日 (1-28)", "Billing Reset Day (1-28)") }}
-            <input v-model.number="trafficForm.resetDay" type="number" min="1" max="28" required>
-          </label>
-          <label>{{ tr("月流量配额 (GB，0 为不限)", "Monthly Quota (GB, 0 = unlimited)") }}
-            <input v-model.number="trafficForm.quotaGB" type="number" min="0" step="0.1" required>
-          </label>
-        </div>
-        <label>{{ tr("计费方式", "Billing Mode") }}
-          <DropdownField v-model="trafficForm.billingMode" :options="trafficBillingModeOptions" :theme="theme" :language="language" menu-id="traffic-modal-billing-menu" :trigger-label="tr('计费方式', 'billing mode')" />
-        </label>
-        <label>{{ tr("校准当前周期已用 (GB，可选)", "Calibrate Current Used (GB, optional)") }}
-          <input v-model.trim="trafficForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空则保持当前累计值', 'Leave empty to keep current total')">
-        </label>
-        <div class="modal-footer-actions">
-          <button class="primary compact" type="submit" :disabled="trafficSaving">{{ trafficSaving ? tr("保存中…", "Saving…") : tr("保存流量设置", "Save Traffic Settings") }}</button>
-          <button class="header-button" type="button" @click="showTrafficModal = false">{{ tr("取消", "Cancel") }}</button>
-        </div>
-      </form>
-    </section>
-  </div>
-
-  <div v-if="showSubscriptionQR && subscription" class="modal-backdrop qr-backdrop" @click.self="showSubscriptionQR = false">
-    <section class="modal subscription-qr-modal" role="dialog" aria-modal="true" aria-labelledby="subscription-qr-title">
-      <div class="modal-head">
-        <div><h2 id="subscription-qr-title">{{ tr("订阅二维码", "Subscription QR Codes") }}</h2></div>
-        <button class="header-button" type="button" @click="showSubscriptionQR = false">{{ tr("关闭", "Close") }}</button>
-      </div>
-      <p>{{ tr("二维码仅在当前浏览器本地生成，不会把订阅 Token 发送给第三方。", "QR codes are generated locally in this browser. Subscription tokens are never sent to third parties.") }}</p>
-      <div class="qr-format-tabs" :aria-label="tr('二维码订阅格式', 'QR subscription format')">
-        <button v-for="profile in subscriptionProfiles" :key="profile.format" type="button" :class="{ active: qrSubscriptionFormat === profile.format }" @click="qrSubscriptionFormat = profile.format">{{ profile.icon }} {{ profile.label }}</button>
-      </div>
-      <div v-if="qrSubscriptionFormat === 'clash'" class="clash-profile-tabs qr-clash-profile-tabs" :aria-label="tr('Clash 二维码模式', 'Clash QR profile')">
-        <button type="button" :class="{ active: clashSubscriptionProfile === 'split' }" @click="clashSubscriptionProfile = 'split'">{{ tr("智能分流防泄露", "Anti-leak Split") }}</button>
-        <button type="button" :class="{ active: clashSubscriptionProfile === 'global' }" @click="clashSubscriptionProfile = 'global'">{{ tr("全局极简", "Minimal Global") }}</button>
-      </div>
-      <div class="qr-code-surface">
-        <QrcodeVue :value="subscriptionURL(qrSubscriptionFormat)" :size="240" level="M" render-as="svg" background="#ffffff" foreground="#111827"/>
-      </div>
-    </section>
-  </div>
-
-  <div v-if="showSystemSettings" class="modal-backdrop settings-backdrop" @click.self="showSystemSettings = false">
-    <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="system-settings-title">
-      <div class="modal-head">
-        <div><h2 id="system-settings-title">{{ tr("系统设置", "System Settings") }}</h2></div>
-        <button class="header-button" type="button" @click="showSystemSettings = false">{{ tr("关闭", "Close") }}</button>
-      </div>
-      <p v-if="error" class="alert error">{{ error }}</p>
-      <p v-if="notice" class="alert success">{{ notice }}</p>
-      <div class="settings-grid">
-        <section class="panel settings-actions-panel">
-          <div class="settings-actions-copy"><h3>{{ tr("系统操作", "System Operations") }}</h3></div>
-          <div class="settings-language">
-            <span>{{ tr("语言", "Language") }}</span>
-            <DropdownField :model-value="language" :options="languageOptions" :theme="theme" :language="language" menu-id="global-language-menu" :trigger-label="tr('语言', 'language')" @change="updateLanguage" />
-          </div>
-          <div class="system-actions">
-            <button class="ghost" @click="createBackup">{{ tr("下载备份", "Download Backup") }}</button>
-            <button class="ghost" @click="loadLogs">{{ tr("读取日志", "View Logs") }}</button>
-            <button class="ghost" @click="startUpdate">{{ tr("更新", "Update") }}</button>
-            <button class="danger-link" @click="restartService">{{ tr("重启面板", "Restart Panel") }}</button>
-          </div>
-        </section>
-        <section class="panel settings-group">
-          <h3>{{ tr("基础配置", "General Settings") }}</h3>
-          <div class="settings-subsection account-country-subsection">
-            <h4 class="account-id-heading">{{ tr("账号 ID", "Account ID") }}：<strong>{{ session?.username }}</strong></h4>
-            <div class="country-setting">
-              <label><span>{{ tr("国家", "Country") }}</span><DropdownField v-model="countryCodeDraft" :options="countryOptions" :theme="theme" :language="language" menu-id="country-setting-menu" :trigger-label="tr('国家', 'country')" searchable required @change="updateCountry" /></label>
-            </div>
-            <p>{{ tr("系统会根据公网 IP 自动识别；也可使用两位 ISO 国家代码覆盖。", "Detected from the public IP; you can override it with a two-letter ISO country code.") }}</p>
-          </div>
-          <form class="settings-subsection" @submit.prevent="updateServerName">
-            <h4>{{ tr("服务器名称", "Server Name") }}</h4>
-            <p>{{ tr("用于系统状态标题以及后续新建节点的默认名称；不会重命名已有节点。", "Used for the status title and default names of future nodes. Existing nodes are not renamed.") }}</p>
-            <label>{{ tr("服务器名称", "Server Name") }}<input v-model.trim="serverNameDraft" maxlength="64" required></label>
-            <button class="primary compact" type="submit">{{ tr("保存服务器名称", "Save Server Name") }}</button>
-          </form>
-          <form class="settings-subsection" @submit.prevent="updatePublicHost">
-            <h4>{{ tr("公网地址", "Public Address") }}</h4>
-            <p>{{ tr("用于节点 URI 和订阅，不包含协议、端口或路径。", "Used in node URIs and subscriptions; do not include a scheme, port, or path.") }}</p>
-            <label>{{ tr("域名或 IP", "Domain or IP") }}<input v-model="publicHost" required></label>
-            <button class="primary compact" type="submit">{{ tr("保存并更新导出", "Save and Update Exports") }}</button>
-          </form>
-          <form class="settings-subsection" @submit.prevent="updateNodeStartPort">
-            <h4>{{ tr("节点起始端口", "Starting Node Port") }}</h4>
-            <p>{{ tr("修改后，普通节点会按创建顺序重新分配；VLESS-WS 保持 Cloudflare HTTPS 专用端口，Argo 保持 Tunnel 入口端口。", "Regular nodes are reassigned by creation order. VLESS-WS keeps a Cloudflare HTTPS port, while Argo keeps its Tunnel origin port.") }}</p>
-            <label>{{ tr("起始端口", "Starting Port") }}<input v-model.number="nodeStartPortDraft" type="number" min="1" max="65535" required></label>
-            <div class="detail-list compact-details">
-              <p><span>{{ tr("当前起始端口", "Current Starting Port") }}</span>{{ nodeStartPort }}</p>
-              <p><span>{{ tr("下一个可用端口", "Next Available Port") }}</span>{{ nextNodePort }}</p>
-            </div>
-            <button class="primary compact" type="submit">{{ tr("保存并重新匹配节点", "Save and Remap Nodes") }}</button>
-          </form>
-          <form class="settings-subsection" @submit.prevent="saveTrafficSettings">
-            <h4>{{ tr("月流量统计与校准", "Monthly Traffic & Calibration") }}</h4>
-            <p>{{ tr("按主公网网卡持久化累计月度流量，重启不丢数据；可填入服务商后台数值同步校准。", "Persists monthly traffic on the primary public interface across reboots, with optional provider calibration.") }}</p>
-            <p v-if="trafficError" class="alert error">{{ trafficError }}</p>
-            <div class="form-grid">
-              <label>{{ tr("重置日 (1-28)", "Reset Day (1-28)") }}<input v-model.number="trafficForm.resetDay" type="number" min="1" max="28" required></label>
-              <label>{{ tr("月配额 (GB)", "Monthly Quota (GB)") }}<input v-model.number="trafficForm.quotaGB" type="number" min="0" step="0.1" required></label>
-            </div>
-            <label>{{ tr("计费方式", "Billing Mode") }}
-              <DropdownField v-model="trafficForm.billingMode" :options="trafficBillingModeOptions" :theme="theme" :language="language" menu-id="settings-traffic-billing-menu" :trigger-label="tr('计费方式', 'billing mode')" />
-            </label>
-            <label>{{ tr("校准当前已用 (GB，可选)", "Calibrate Used (GB, optional)") }}<input v-model.trim="trafficForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空则不改动当前累计值', 'Leave empty to keep current value')"></label>
-            <button class="primary compact" type="submit" :disabled="trafficSaving">{{ trafficSaving ? tr("保存中…", "Saving…") : tr("保存流量设置", "Save Traffic Settings") }}</button>
-          </form>
-        </section>
-        <section class="panel settings-group security-settings-group">
-          <h3>{{ tr("协议与安全", "Protocols & Security") }}</h3>
-          <form class="settings-subsection" @submit.prevent="updateOutboundStrategy">
-            <h4>{{ tr("原生出站 IP 策略", "Native Outbound IP Strategy") }}</h4>
-            <p>{{ tr("控制 VPS 原生出站的域名解析策略。推荐使用「优先 IPv4」避免双栈 IPv6 漂移导致平台风控，修改后将自动校验并热重载 sing-box。", "Controls domain resolution for the native VPS outbound. Prefer IPv4 avoids dual-stack IPv6 drift and reloads sing-box atomically.") }}</p>
-            <label>{{ tr("解析策略", "Resolution Strategy") }}
-              <DropdownField v-model="outboundStrategyDraft" :options="outboundStrategyOptions" :theme="theme" :language="language" menu-id="outbound-strategy-menu" :trigger-label="tr('出站策略', 'outbound strategy')" />
-            </label>
-            <button class="primary compact" type="submit">{{ tr("应用出站策略", "Apply Outbound Strategy") }}</button>
-          </form>
-          <div class="settings-subsection protocol-prerequisites">
-            <h4>{{ tr("协议前置配置", "Protocol Prerequisites") }}</h4>
-            <p v-if="systemInfo.mockMode" class="inline-notice">{{ tr("当前为测试模式，所有协议均已解锁：填写假域名后执行模拟检测，不会修改 DNS、申请真实证书或启动 cloudflared。", "Test mode unlocks all protocols. Demo-domain checks are simulated and do not change DNS, issue certificates, or start cloudflared.") }}</p>
-            <p v-else>{{ tr("HTTPS 入口可在此检测；Argo 由 VPS 中的 j-ui 管理菜单逐步部署，此处只展示真实状态。", "HTTPS ingress can be verified here. Deploy Argo step by step from the j-ui management menu on the VPS; this page only shows its actual status.") }}</p>
-            <p v-if="!systemInfo.mockMode" class="inline-notice">{{ protocolPrerequisites.certificateReady
-              ? tr(`节点 SSL 证书可用：${protocolPrerequisites.certificateServerName}`, `Node SSL certificate ready: ${protocolPrerequisites.certificateServerName}`)
-              : tr("节点 SSL 证书不可用，请运行 j-ui ssl 重新申请。", "Node SSL certificate unavailable; run j-ui ssl to issue it again.") }}</p>
-            <form class="prerequisite-card" @submit.prevent="verifyProtocolPrerequisite('https')">
-              <div class="prerequisite-head">
-                <div><strong>{{ tr("HTTPS 入口", "HTTPS Ingress") }}</strong><small>{{ tr("用于 VLESS-WS 的域名入口；橙云域名会自动使用 Cloudflare 支持的 HTTPS 端口。", "Domain ingress for VLESS-WS. Proxied domains automatically use a Cloudflare-supported HTTPS port.") }}</small></div>
-                <span class="status-pill" :class="{ muted: !protocolPrerequisites.httpsIngressEnabled || protocolPrerequisitesDraft.httpsIngressDomain !== protocolPrerequisites.httpsIngressDomain }">
-                  {{ protocolPrerequisites.httpsIngressEnabled
-                    ? protocolPrerequisitesDraft.httpsIngressDomain === protocolPrerequisites.httpsIngressDomain ? tr("已验证", "Verified") : tr("待重新检测", "Recheck Required")
-                    : tr("未配置", "Not Configured") }}
-                </span>
-              </div>
-              <label>{{ tr("HTTPS 公网域名", "HTTPS Public Domain") }}
-                <input v-model.trim="protocolPrerequisitesDraft.httpsIngressDomain" placeholder="ws.example.com" required>
-                <small>{{ systemInfo.mockMode ? tr("测试模式可使用假域名。", "A demo domain may be used in test mode.") : tr("请将域名解析到当前 VPS；检测时会自动申请匹配证书，需确保 TCP 80 可访问。", "Point the domain to this VPS. Verification will issue a matching certificate and requires public TCP 80 access.") }}</small>
-              </label>
-              <div class="prerequisite-actions">
-                <button class="primary compact" type="submit">{{ systemInfo.mockMode ? tr("模拟检测并保存", "Simulate, Verify & Save") : tr("检测并保存", "Verify & Save") }}</button>
-                <button v-if="protocolPrerequisites.httpsIngressEnabled" class="header-button" type="button" @click="clearProtocolPrerequisite('https')">{{ tr("清除配置", "Clear") }}</button>
+            <form class="settings-subsection" @submit.prevent="updateServerName">
+              <h4>{{ tr("服务器名称", "Server Name") }}</h4>
+              <p>{{ tr("用于标题及后续新建节点的默认名称。", "Used for the title and default names of future nodes.") }}</p>
+              <div class="settings-inline-row">
+                <input v-model.trim="serverNameDraft" :aria-label="tr('服务器名称', 'Server Name')" maxlength="64" required>
+                <button class="primary compact" type="submit">{{ tr("保存名称", "Save Name") }}</button>
               </div>
             </form>
-            <form v-if="systemInfo.mockMode" class="prerequisite-card" @submit.prevent="verifyProtocolPrerequisite('cloudflare')">
-              <div class="prerequisite-head">
-                <div><strong>Cloudflare Tunnel</strong><small>{{ tr("用于 Argo 的固定域名 WebSocket 公网入口。", "Provides a fixed-domain WebSocket ingress for Argo.") }}</small></div>
-                <span class="status-pill" :class="{ muted: !protocolPrerequisites.cloudflareTunnelEnabled || protocolPrerequisitesDraft.cloudflareTunnelDomain !== protocolPrerequisites.cloudflareTunnelDomain }">
-                  {{ protocolPrerequisites.cloudflareTunnelEnabled
-                    ? protocolPrerequisitesDraft.cloudflareTunnelDomain === protocolPrerequisites.cloudflareTunnelDomain ? tr("已验证", "Verified") : tr("待重新检测", "Recheck Required")
-                    : tr("未配置", "Not Configured") }}
-                </span>
-              </div>
-              <label>{{ tr("Tunnel 公网域名", "Tunnel Public Domain") }}
-                <input v-model.trim="protocolPrerequisitesDraft.cloudflareTunnelDomain" placeholder="argo.example.com" required>
-                <small>{{ tr("测试模式仅模拟验证；正式环境请在 VPS 运行 j-ui argo 自动配置。", "Verification is simulated in test mode. Run j-ui argo on the VPS for automatic production setup.") }}</small>
-              </label>
-              <label>{{ tr("本机入口端口", "Local Origin Port") }}
-                <input v-model.number="protocolPrerequisitesDraft.cloudflareTunnelOriginPort" type="number" min="1" max="65535" required>
-                <small>{{ tr("正式环境中，J-UI 会自动把固定 Tunnel 回源到该端口，例如 http://127.0.0.1:2080。", "In production, J-UI automatically points the fixed Tunnel to this origin, for example http://127.0.0.1:2080.") }}</small>
-              </label>
-              <p v-if="protocolPrerequisites.cloudflareTunnelEnabled && protocolPrerequisites.cloudflareTunnelOriginPort" class="detected-origin">
-                {{ tr("已检测本机入口", "Detected local ingress") }}：127.0.0.1:{{ protocolPrerequisites.cloudflareTunnelOriginPort }}，{{ tr("新建 Argo 将自动使用该端口。", "New Argo nodes will use this port automatically.") }}
-              </p>
-              <div class="prerequisite-actions">
-                <button class="primary compact" type="submit">{{ systemInfo.mockMode ? tr("模拟检测并保存", "Simulate, Verify & Save") : tr("检测并保存", "Verify & Save") }}</button>
-                <button v-if="protocolPrerequisites.cloudflareTunnelEnabled" class="header-button" type="button" @click="clearProtocolPrerequisite('cloudflare')">{{ tr("清除配置", "Clear") }}</button>
-                <a class="primary compact argo-guide-link" :href="argoGuideUrl" target="_blank" rel="noopener noreferrer">📖 {{ tr("跳转 GitHub 查看教程", "Open GitHub Tutorial") }}</a>
+            <form class="settings-subsection" @submit.prevent="updatePublicHost">
+              <h4>{{ tr("公网地址", "Public Address") }}</h4>
+              <p>{{ tr("写入节点 URI 和订阅，不含协议、端口或路径。", "Used in node URIs and subscriptions; no scheme, port, or path.") }}</p>
+              <div class="settings-inline-row">
+                <input v-model="publicHost" :aria-label="tr('域名或 IP', 'Domain or IP')" required>
+                <button class="primary compact" type="submit">{{ tr("保存并更新", "Save & Update") }}</button>
               </div>
             </form>
-            <div v-else class="prerequisite-card">
-              <div class="prerequisite-head">
-                <div><strong>Cloudflare Tunnel</strong><small>{{ tr("用于 Argo 的固定域名 WebSocket 公网入口。", "Provides a fixed-domain WebSocket ingress for Argo.") }}</small></div>
-                <span class="status-pill" :class="{ muted: !protocolPrerequisites.cloudflareTunnelEnabled }">
-                  {{ protocolPrerequisites.cloudflareTunnelEnabled ? tr("已验证", "Verified") : tr("未部署", "Not Deployed") }}
-                </span>
+            <form class="settings-subsection" @submit.prevent="updateNodeStartPort">
+              <h4>{{ tr("节点起始端口", "Starting Node Port") }}</h4>
+              <p>{{ tr("当前起始", "Current") }} {{ nodeStartPort }} · {{ tr("下一可用", "Next") }} {{ nextNodePort }}（{{ tr("修改后普通节点按顺序重配", "regular nodes remap in order") }}）</p>
+              <div class="settings-inline-row">
+                <input v-model.number="nodeStartPortDraft" :aria-label="tr('起始端口', 'Starting Port')" type="number" min="1" max="65535" required>
+                <button class="primary compact" type="submit">{{ tr("保存并重配", "Save & Remap") }}</button>
               </div>
-              <div v-if="protocolPrerequisites.cloudflareTunnelEnabled" class="detail-list compact-details argo-status-details">
-                <p><span>{{ tr("公网域名", "Public Domain") }}</span>{{ protocolPrerequisites.cloudflareTunnelDomain }}</p>
-                <p><span>{{ tr("本机入口", "Local Origin") }}</span>127.0.0.1:{{ protocolPrerequisites.cloudflareTunnelOriginPort }}</p>
-                <p><span>{{ tr("上次验证", "Last Verified") }}</span>{{ displayDateTime(protocolPrerequisites.cloudflareTunnelVerifiedAt || "") }}</p>
-              </div>
-              <p v-else class="inline-notice">{{ tr("请登录 VPS 运行 j-ui argo，输入受限 Cloudflare API Token 和固定子域名；J-UI 会自动创建 Tunnel、DNS 与回源规则。", "Run j-ui argo on the VPS and provide a scoped Cloudflare API token plus a fixed subdomain. J-UI creates the Tunnel, DNS, and origin route automatically.") }}</p>
-              <div class="prerequisite-actions">
-                <button v-if="protocolPrerequisites.cloudflareTunnelEnabled" class="primary compact" type="button" @click="verifyProtocolPrerequisite('cloudflare')">{{ tr("重新进行端到端检测", "Run End-to-End Check Again") }}</button>
-                <a class="primary compact argo-guide-link" :href="argoGuideUrl" target="_blank" rel="noopener noreferrer">📖 {{ tr("跳转 GitHub 查看教程", "Open GitHub Tutorial") }}</a>
-              </div>
-            </div>
-          </div>
-          <form class="settings-subsection security-password" @submit.prevent="changePassword">
-            <h4>{{ tr("修改密码", "Change Password") }}</h4>
-            <div class="security-password-fields">
-              <label>{{ tr("当前密码", "Current Password") }}<input v-model="passwordForm.currentPassword" type="password" required></label>
-              <label>{{ tr("新密码", "New Password") }}<input v-model="passwordForm.newPassword" type="password" required></label>
-            </div>
-            <button class="primary compact" type="submit">{{ tr("更新并退出所有会话", "Update and Sign Out All Sessions") }}</button>
-          </form>
-        </section>
-      </div>
-    </section>
-  </div>
+            </form>
+          </section>
 
-  <div v-if="showLogs" class="modal-backdrop logs-backdrop" @click.self="showLogs = false">
-    <section class="modal logs-modal" role="dialog" aria-modal="true" aria-labelledby="system-logs-title">
-      <div class="modal-head">
-        <div><h2 id="system-logs-title">{{ tr("系统日志", "System Logs") }}</h2></div>
-        <div class="modal-head-actions"><button class="ghost" type="button" @click="loadLogs">{{ tr("刷新日志", "Refresh Logs") }}</button><button class="header-button" type="button" @click="showLogs = false">{{ tr("关闭", "Close") }}</button></div>
+          <section v-else-if="settingsCategory === 'traffic'" class="settings-pane" data-pane="traffic">
+            <h3>{{ tr("流量与出站", "Traffic & Outbound") }}</h3>
+            <form class="settings-subsection" @submit.prevent="saveTrafficSettings">
+              <h4>{{ tr("月流量统计与校准", "Monthly Traffic & Calibration") }}</h4>
+              <p>{{ tr("按主公网网卡持久化累计月度流量，重启不丢数据；可填入服务商后台数值同步校准。", "Persists monthly traffic on the primary public interface across reboots, with optional provider calibration.") }}</p>
+              <p v-if="trafficError" class="alert error">{{ trafficError }}</p>
+              <div class="form-grid">
+                <label>{{ tr("重置日 (1-28)", "Reset Day (1-28)") }}<input v-model.number="trafficForm.resetDay" type="number" min="1" max="28" required></label>
+                <label>{{ tr("月配额 (GB)", "Monthly Quota (GB)") }}<input v-model.number="trafficForm.quotaGB" type="number" min="0" step="0.1" required></label>
+              </div>
+              <label>{{ tr("计费方式", "Billing Mode") }}
+                <DropdownField v-model="trafficForm.billingMode" :options="trafficBillingModeOptions" :theme="theme" :language="language" menu-id="settings-traffic-billing-menu" :trigger-label="tr('计费方式', 'billing mode')" />
+              </label>
+              <label>{{ tr("校准当前已用 (GB，可选)", "Calibrate Used (GB, optional)") }}<input v-model.trim="trafficForm.calibratedUsedGB" type="number" min="0" step="0.01" :placeholder="tr('留空则不改动当前累计值', 'Leave empty to keep current value')"></label>
+              <button class="primary compact" type="submit" :disabled="trafficSaving">{{ trafficSaving ? tr("保存中…", "Saving…") : tr("保存流量设置", "Save Traffic Settings") }}</button>
+            </form>
+            <form class="settings-subsection" @submit.prevent="updateOutboundStrategy">
+              <h4>{{ tr("原生出站 IP 策略", "Native Outbound IP Strategy") }}</h4>
+              <p>{{ tr("控制 VPS 原生出站的域名解析策略。推荐使用「优先 IPv4」避免双栈 IPv6 漂移导致平台风控，修改后将自动校验并热重载 sing-box。", "Controls domain resolution for the native VPS outbound. Prefer IPv4 avoids dual-stack IPv6 drift and reloads sing-box atomically.") }}</p>
+              <label>{{ tr("解析策略", "Resolution Strategy") }}
+                <DropdownField v-model="outboundStrategyDraft" :options="outboundStrategyOptions" :theme="theme" :language="language" menu-id="outbound-strategy-menu" :trigger-label="tr('出站策略', 'outbound strategy')" />
+              </label>
+              <button class="primary compact" type="submit">{{ tr("应用出站策略", "Apply Outbound Strategy") }}</button>
+            </form>
+          </section>
+
+          <section v-else-if="settingsCategory === 'security'" class="settings-pane" data-pane="security">
+            <h3>{{ tr("协议与安全", "Protocols & Security") }}</h3>
+            <div class="settings-subsection protocol-prerequisites">
+              <h4>{{ tr("协议前置配置", "Protocol Prerequisites") }}</h4>
+              <p v-if="systemInfo.mockMode" class="inline-notice">{{ tr("当前为测试模式，所有协议均已解锁：填写假域名后执行模拟检测，不会修改 DNS、申请真实证书或启动 cloudflared。", "Test mode unlocks all protocols. Demo-domain checks are simulated and do not change DNS, issue certificates, or start cloudflared.") }}</p>
+              <p v-else>{{ tr("HTTPS 入口可在此检测；Argo 由 VPS 中的 j-ui 管理菜单逐步部署，此处只展示真实状态。", "HTTPS ingress can be verified here. Deploy Argo step by step from the j-ui management menu on the VPS; this page only shows its actual status.") }}</p>
+              <p v-if="!systemInfo.mockMode" class="inline-notice">{{ protocolPrerequisites.certificateReady
+                ? tr(`节点 SSL 证书可用：${protocolPrerequisites.certificateServerName}`, `Node SSL certificate ready: ${protocolPrerequisites.certificateServerName}`)
+                : tr("节点 SSL 证书不可用，请运行 j-ui ssl 重新申请。", "Node SSL certificate unavailable; run j-ui ssl to issue it again.") }}</p>
+              <form class="prerequisite-card" @submit.prevent="verifyProtocolPrerequisite('https')">
+                <div class="prerequisite-head">
+                  <div><strong>{{ tr("HTTPS 入口", "HTTPS Ingress") }}</strong><small>{{ tr("用于 VLESS-WS 的域名入口；橙云域名会自动使用 Cloudflare 支持的 HTTPS 端口。", "Domain ingress for VLESS-WS. Proxied domains automatically use a Cloudflare-supported HTTPS port.") }}</small></div>
+                  <span class="status-pill" :class="{ muted: !protocolPrerequisites.httpsIngressEnabled || protocolPrerequisitesDraft.httpsIngressDomain !== protocolPrerequisites.httpsIngressDomain }">
+                    {{ protocolPrerequisites.httpsIngressEnabled
+                      ? protocolPrerequisitesDraft.httpsIngressDomain === protocolPrerequisites.httpsIngressDomain ? tr("已验证", "Verified") : tr("待重新检测", "Recheck Required")
+                      : tr("未配置", "Not Configured") }}
+                  </span>
+                </div>
+                <label>{{ tr("HTTPS 公网域名", "HTTPS Public Domain") }}
+                  <input v-model.trim="protocolPrerequisitesDraft.httpsIngressDomain" placeholder="ws.example.com" required>
+                  <small>{{ systemInfo.mockMode ? tr("测试模式可使用假域名。", "A demo domain may be used in test mode.") : tr("请将域名解析到当前 VPS；检测时会自动申请匹配证书，需确保 TCP 80 可访问。", "Point the domain to this VPS. Verification will issue a matching certificate and requires public TCP 80 access.") }}</small>
+                </label>
+                <div class="prerequisite-actions">
+                  <button class="primary compact" type="submit">{{ systemInfo.mockMode ? tr("模拟检测并保存", "Simulate, Verify & Save") : tr("检测并保存", "Verify & Save") }}</button>
+                  <button v-if="protocolPrerequisites.httpsIngressEnabled" class="header-button" type="button" @click="clearProtocolPrerequisite('https')">{{ tr("清除配置", "Clear") }}</button>
+                </div>
+              </form>
+              <form v-if="systemInfo.mockMode" class="prerequisite-card" @submit.prevent="verifyProtocolPrerequisite('cloudflare')">
+                <div class="prerequisite-head">
+                  <div><strong>Cloudflare Tunnel</strong><small>{{ tr("用于 Argo 的固定域名 WebSocket 公网入口。", "Provides a fixed-domain WebSocket ingress for Argo.") }}</small></div>
+                  <span class="status-pill" :class="{ muted: !protocolPrerequisites.cloudflareTunnelEnabled || protocolPrerequisitesDraft.cloudflareTunnelDomain !== protocolPrerequisites.cloudflareTunnelDomain }">
+                    {{ protocolPrerequisites.cloudflareTunnelEnabled
+                      ? protocolPrerequisitesDraft.cloudflareTunnelDomain === protocolPrerequisites.cloudflareTunnelDomain ? tr("已验证", "Verified") : tr("待重新检测", "Recheck Required")
+                      : tr("未配置", "Not Configured") }}
+                  </span>
+                </div>
+                <label>{{ tr("Tunnel 公网域名", "Tunnel Public Domain") }}
+                  <input v-model.trim="protocolPrerequisitesDraft.cloudflareTunnelDomain" placeholder="argo.example.com" required>
+                  <small>{{ tr("测试模式仅模拟验证；正式环境请在 VPS 运行 j-ui argo 自动配置。", "Verification is simulated in test mode. Run j-ui argo on the VPS for automatic production setup.") }}</small>
+                </label>
+                <label>{{ tr("本机入口端口", "Local Origin Port") }}
+                  <input v-model.number="protocolPrerequisitesDraft.cloudflareTunnelOriginPort" type="number" min="1" max="65535" required>
+                  <small>{{ tr("正式环境中，J-UI 会自动把固定 Tunnel 回源到该端口，例如 http://127.0.0.1:2080。", "In production, J-UI automatically points the fixed Tunnel to this origin, for example http://127.0.0.1:2080.") }}</small>
+                </label>
+                <p v-if="protocolPrerequisites.cloudflareTunnelEnabled && protocolPrerequisites.cloudflareTunnelOriginPort" class="detected-origin">
+                  {{ tr("已检测本机入口", "Detected local ingress") }}：127.0.0.1:{{ protocolPrerequisites.cloudflareTunnelOriginPort }}，{{ tr("新建 Argo 将自动使用该端口。", "New Argo nodes will use this port automatically.") }}
+                </p>
+                <div class="prerequisite-actions">
+                  <button class="primary compact" type="submit">{{ systemInfo.mockMode ? tr("模拟检测并保存", "Simulate, Verify & Save") : tr("检测并保存", "Verify & Save") }}</button>
+                  <button v-if="protocolPrerequisites.cloudflareTunnelEnabled" class="header-button" type="button" @click="clearProtocolPrerequisite('cloudflare')">{{ tr("清除配置", "Clear") }}</button>
+                  <a class="primary compact argo-guide-link" :href="argoGuideUrl" target="_blank" rel="noopener noreferrer">📖 {{ tr("跳转 GitHub 查看教程", "Open GitHub Tutorial") }}</a>
+                </div>
+              </form>
+              <div v-else class="prerequisite-card">
+                <div class="prerequisite-head">
+                  <div><strong>Cloudflare Tunnel</strong><small>{{ tr("用于 Argo 的固定域名 WebSocket 公网入口。", "Provides a fixed-domain WebSocket ingress for Argo.") }}</small></div>
+                  <span class="status-pill" :class="{ muted: !protocolPrerequisites.cloudflareTunnelEnabled }">
+                    {{ protocolPrerequisites.cloudflareTunnelEnabled ? tr("已验证", "Verified") : tr("未部署", "Not Deployed") }}
+                  </span>
+                </div>
+                <div v-if="protocolPrerequisites.cloudflareTunnelEnabled" class="detail-list compact-details argo-status-details">
+                  <p><span>{{ tr("公网域名", "Public Domain") }}</span>{{ protocolPrerequisites.cloudflareTunnelDomain }}</p>
+                  <p><span>{{ tr("本机入口", "Local Origin") }}</span>127.0.0.1:{{ protocolPrerequisites.cloudflareTunnelOriginPort }}</p>
+                  <p><span>{{ tr("上次验证", "Last Verified") }}</span>{{ displayDateTime(protocolPrerequisites.cloudflareTunnelVerifiedAt || "") }}</p>
+                </div>
+                <p v-else class="inline-notice">{{ tr("请登录 VPS 运行 j-ui argo，输入受限 Cloudflare API Token 和固定子域名；J-UI 会自动创建 Tunnel、DNS 与回源规则。", "Run j-ui argo on the VPS and provide a scoped Cloudflare API token plus a fixed subdomain. J-UI creates the Tunnel, DNS, and origin route automatically.") }}</p>
+                <div class="prerequisite-actions">
+                  <button v-if="protocolPrerequisites.cloudflareTunnelEnabled" class="primary compact" type="button" @click="verifyProtocolPrerequisite('cloudflare')">{{ tr("重新进行端到端检测", "Run End-to-End Check Again") }}</button>
+                  <a class="primary compact argo-guide-link" :href="argoGuideUrl" target="_blank" rel="noopener noreferrer">📖 {{ tr("跳转 GitHub 查看教程", "Open GitHub Tutorial") }}</a>
+                </div>
+              </div>
+            </div>
+            <form class="settings-subsection security-password" @submit.prevent="changePassword">
+              <h4>{{ tr("修改密码", "Change Password") }}</h4>
+              <div class="security-password-fields">
+                <label>{{ tr("当前密码", "Current Password") }}<input v-model="passwordForm.currentPassword" type="password" required></label>
+                <label>{{ tr("新密码", "New Password") }}<input v-model="passwordForm.newPassword" type="password" required></label>
+              </div>
+              <button class="primary compact" type="submit">{{ tr("更新并退出所有会话", "Update and Sign Out All Sessions") }}</button>
+            </form>
+          </section>
+
+          <section v-else-if="settingsCategory === 'alerts'" class="settings-pane" data-pane="alerts">
+            <div class="alerts-head">
+              <h3>{{ tr("告警通知", "Alert Notifications") }}</h3>
+              <span class="status-pill" :class="{ muted: !alertForm.enabled }">{{ alertForm.enabled ? tr("已启用", "Enabled") : tr("未启用", "Disabled") }}</span>
+            </div>
+            <p v-if="alertSettings?.lastSentAt || alertSettings?.lastError" class="inline-notice alerts-meta">
+              <span v-if="alertSettings.lastSentAt">{{ tr("最近发送：", "Last sent: ") }}{{ displayDateTime(new Date(alertSettings.lastSentAt * 1000).toISOString()) }}</span>
+              <span v-if="alertSettings.lastError" class="alerts-last-err">{{ tr("最近错误：", "Last error: ") }}{{ alertSettings.lastError }}</span>
+            </p>
+            <p v-if="alertError" class="alert error" role="alert">{{ alertError }}</p>
+            <form class="alerts-form" @submit.prevent="saveAlertSettings">
+              <div class="settings-subsection">
+                <div class="alerts-master-row">
+                  <label class="alerts-check"><input v-model="alertForm.enabled" type="checkbox"><span><strong>{{ tr("启用告警推送", "Enable alert notifications") }}</strong></span></label>
+                  <label class="alerts-cooldown"><span>{{ tr("冷却时间 (分钟)", "Cooldown (min)") }}</span><input v-model.number="alertForm.cooldownMinutes" type="number" min="1" max="1440" required></label>
+                </div>
+                <p>{{ tr("故障持续期间按冷却时间去重，恢复时立即推送；HTTPS 证书警告默认 24 小时去重一次。", "Repeats are deduplicated by cooldown; recoveries send immediately. Certificate warnings deduplicate for 24h.") }}</p>
+              </div>
+              <div class="settings-subsection">
+                <div class="alerts-channel-head">
+                  <label class="alerts-check"><input v-model="alertForm.telegramEnabled" type="checkbox"><span><strong>Telegram Bot</strong></span></label>
+                  <span v-if="alertSettings?.hasBotToken && !alertForm.clearBotToken" class="status-pill">{{ tr("Token 已保存", "Token saved") }}</span>
+                </div>
+                <div class="form-grid">
+                  <label>{{ tr("Bot Token", "Bot Token") }}
+                    <div class="settings-inline-row">
+                      <input v-model="alertForm.telegramBotToken" type="password" autocomplete="new-password" :placeholder="alertSettings?.hasBotToken && !alertForm.clearBotToken ? tr('留空保持已有 Token', 'Leave empty to keep saved token') : '123456:ABC...'">
+                      <button v-if="alertSettings?.hasBotToken && !alertForm.clearBotToken" class="btn-text" type="button" @click="alertForm.clearBotToken = true">{{ tr("清除", "Clear") }}</button>
+                    </div>
+                  </label>
+                  <label>{{ tr("Chat ID", "Chat ID") }}
+                    <input v-model.trim="alertForm.telegramChatId" autocomplete="off" placeholder="-1001234567890">
+                  </label>
+                </div>
+              </div>
+              <div class="settings-subsection">
+                <div class="alerts-channel-head">
+                  <label class="alerts-check"><input v-model="alertForm.webhookEnabled" type="checkbox"><span><strong>Webhook</strong></span></label>
+                  <span v-if="alertSettings?.hasWebhookSecret && !alertForm.clearWebhookSecret" class="status-pill">{{ tr("签名密钥已保存", "Secret saved") }}</span>
+                </div>
+                <div class="form-grid">
+                  <label>{{ tr("Webhook URL", "Webhook URL") }}
+                    <input v-model.trim="alertForm.webhookUrl" type="url" autocomplete="off" placeholder="https://example.com/hooks/j-ui">
+                  </label>
+                  <label>{{ tr("签名密钥（可选）", "Signing Secret (optional)") }}
+                    <div class="settings-inline-row">
+                      <input v-model="alertForm.webhookSecret" type="password" autocomplete="new-password" :placeholder="alertSettings?.hasWebhookSecret && !alertForm.clearWebhookSecret ? tr('留空保持已有密钥', 'Leave empty to keep saved secret') : tr('用于 X-JUI-Signature-256 验签', 'Used for X-JUI-Signature-256')">
+                      <button v-if="alertSettings?.hasWebhookSecret && !alertForm.clearWebhookSecret" class="btn-text" type="button" @click="alertForm.clearWebhookSecret = true">{{ tr("清除", "Clear") }}</button>
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <div class="settings-subsection">
+                <h4>{{ tr("告警事件", "Alert Events") }}</h4>
+                <div class="alert-events-grid">
+                  <label class="alerts-check"><input v-model="alertForm.events.monitorDown" type="checkbox"><span>{{ tr("业务心跳故障 / 恢复", "Monitor down / recovery") }}</span></label>
+                  <label class="alerts-check"><input v-model="alertForm.events.certExpiring" type="checkbox"><span>{{ tr("HTTPS 证书 ≤ 7 天", "HTTPS cert ≤ 7 days") }}</span></label>
+                  <label class="alerts-check"><input v-model="alertForm.events.serverOffline" type="checkbox"><span>{{ tr("远程服务器离线 / 恢复", "Server offline / recovery") }}</span></label>
+                  <label class="alerts-check"><input v-model="alertForm.events.trafficQuota" type="checkbox"><span>{{ tr("月流量达 80% / 95%", "Traffic quota 80% / 95%") }}</span></label>
+                  <label class="alerts-check"><input v-model="alertForm.events.outboundFailure" type="checkbox"><span>{{ tr("住宅出口探活失败 / 恢复", "Residential exit failure") }}</span></label>
+                </div>
+              </div>
+              <div class="modal-footer-actions">
+                <button class="btn-soft modal-secondary-left" type="button" data-op="test-alerts" :disabled="alertTesting || alertSaving" @click="testAlertSettings">{{ alertTesting ? tr("发送中…", "Sending…") : tr("发送测试通知", "Send Test Alert") }}</button>
+                <button class="btn-primary" type="submit" data-op="save-alerts" :disabled="alertSaving">{{ alertSaving ? tr("保存中…", "Saving…") : tr("保存告警配置", "Save Alert Settings") }}</button>
+              </div>
+            </form>
+          </section>
+
+          <section v-else class="settings-pane" data-pane="ops">
+            <h3>{{ tr("运维与更新", "Operations & Updates") }}</h3>
+            <div class="settings-subsection">
+              <h4>{{ tr("维护与备份", "Maintenance & Backup") }}</h4>
+              <p>{{ tr("下载包含数据库与实例密钥的完整备份，或查看日志、更新、重启面板服务。", "Download a full backup including the database and instance key, or view logs, update, or restart the panel service.") }}</p>
+              <div class="system-actions">
+                <button class="ghost" type="button" @click="createBackup">{{ tr("下载备份", "Download Backup") }}</button>
+                <button class="ghost" type="button" @click="loadLogs">{{ tr("读取日志", "View Logs") }}</button>
+                <button class="ghost" type="button" @click="startUpdate">{{ tr("更新", "Update") }}</button>
+                <button class="danger-link" type="button" @click="restartService">{{ tr("重启面板", "Restart Panel") }}</button>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
-      <pre class="logs">{{ logs || tr("暂无日志", "No logs available") }}</pre>
-    </section>
-  </div>
+      </section>
+    </div>
+
+    <div v-if="activeModal === 'logs'" class="modal-backdrop" @click.self="closeModal">
+      <section class="modal modal-lg logs-modal" role="dialog" aria-modal="true" aria-label="系统日志">
+        <div class="modal-head">
+          <h2>{{ tr("系统与核心日志", "System Logs") }}</h2>
+          <div class="modal-head-actions">
+            <button class="btn-soft" type="button" @click="loadLogs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>{{ tr("刷新日志", "Refresh Logs") }}</button>
+            <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeModal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+          </div>
+        </div>
+        <pre class="logs-output">{{ logs || tr("暂无日志", "No logs available") }}</pre>
+      </section>
+    </div>
 
   <NodeFormModal
     v-if="showNodeForm"
@@ -1827,5 +3123,5 @@ function outboundGeoSubtitle(node: NodeRecord): string {
     @close="showCommonNodes = false"
     @submit="submitCommonNodes"
   />
-
+  </div>
 </template>

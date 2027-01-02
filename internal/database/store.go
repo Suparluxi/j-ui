@@ -306,6 +306,54 @@ func (s *Store) migrate(ctx context.Context) error {
 				updated_at INTEGER NOT NULL DEFAULT 0
 			)`,
 		},
+		{
+			`CREATE TABLE IF NOT EXISTS remote_servers (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				name TEXT NOT NULL,
+				role TEXT NOT NULL DEFAULT '',
+				country_code TEXT NOT NULL DEFAULT '',
+				host TEXT NOT NULL DEFAULT '',
+				token_hash TEXT NOT NULL UNIQUE,
+				billing_mode TEXT NOT NULL DEFAULT 'bidirectional',
+				reset_day INTEGER NOT NULL DEFAULT 1,
+				quota_bytes INTEGER NOT NULL DEFAULT 0,
+				calibration_bytes INTEGER NOT NULL DEFAULT 0,
+				calibration_cycle TEXT NOT NULL DEFAULT '',
+				expires_at TEXT NOT NULL DEFAULT '',
+				notes TEXT NOT NULL DEFAULT '',
+				iface TEXT NOT NULL DEFAULT '',
+				last_rx INTEGER NOT NULL DEFAULT 0,
+				last_tx INTEGER NOT NULL DEFAULT 0,
+				cycle_key TEXT NOT NULL DEFAULT '',
+				cycle_rx INTEGER NOT NULL DEFAULT 0,
+				cycle_tx INTEGER NOT NULL DEFAULT 0,
+				total_rx INTEGER NOT NULL DEFAULT 0,
+				total_tx INTEGER NOT NULL DEFAULT 0,
+				last_seen_at INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS service_monitors (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				server_id INTEGER NOT NULL DEFAULT 0,
+				name TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK (kind IN ('http', 'tcp', 'systemd')),
+				target TEXT NOT NULL,
+				expected_status INTEGER NOT NULL DEFAULT 200,
+				interval_sec INTEGER NOT NULL DEFAULT 60,
+				timeout_sec INTEGER NOT NULL DEFAULT 8,
+				enabled INTEGER NOT NULL DEFAULT 1,
+				last_status TEXT NOT NULL DEFAULT 'unknown',
+				last_latency_ms INTEGER NOT NULL DEFAULT 0,
+				last_http_code INTEGER NOT NULL DEFAULT 0,
+				cert_days_left INTEGER NOT NULL DEFAULT -1,
+				last_error TEXT NOT NULL DEFAULT '',
+				last_checked_at INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS service_monitors_server_idx ON service_monitors(server_id)`,
+		},
 	}
 
 	var current int
@@ -818,6 +866,255 @@ func (s *Store) SaveTrafficState(ctx context.Context, state TrafficState) error 
 		state.Interface, state.LastRX, state.LastTX,
 		state.CycleKey, state.CycleRX, state.CycleTX,
 		state.TotalRX, state.TotalTX, now,
+	)
+	return err
+}
+
+const remoteServerColumns = `id, name, role, country_code, host, token_hash, billing_mode, reset_day,
+	quota_bytes, calibration_bytes, calibration_cycle, expires_at, notes, iface, last_rx, last_tx,
+	cycle_key, cycle_rx, cycle_tx, total_rx, total_tx, last_seen_at, created_at, updated_at`
+
+func (s *Store) scanRemoteServer(row scanner) (model.RemoteServer, error) {
+	var server model.RemoteServer
+	var createdAt, updatedAt int64
+	err := row.Scan(
+		&server.ID, &server.Name, &server.Role, &server.CountryCode, &server.Host, &server.TokenHash,
+		&server.BillingMode, &server.ResetDay, &server.QuotaBytes, &server.CalibrationBytes,
+		&server.CalibrationCycle, &server.ExpiresAt, &server.Notes, &server.Iface, &server.LastRX,
+		&server.LastTX, &server.CycleKey, &server.CycleRX, &server.CycleTX, &server.TotalRX,
+		&server.TotalTX, &server.LastSeenAt, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return server, err
+	}
+	server.CreatedAt = time.Unix(createdAt, 0).UTC()
+	server.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+	return server, nil
+}
+
+func (s *Store) CreateRemoteServer(ctx context.Context, server model.RemoteServer) (model.RemoteServer, error) {
+	if server.BillingMode == "" {
+		server.BillingMode = model.TrafficBillingBidirectional
+	}
+	if server.ResetDay < 1 || server.ResetDay > 28 {
+		server.ResetDay = 1
+	}
+	now := time.Now().Unix()
+	result, err := s.db.ExecContext(ctx,
+		`INSERT INTO remote_servers(name, role, country_code, host, token_hash, billing_mode, reset_day,
+		 quota_bytes, calibration_bytes, calibration_cycle, expires_at, notes, iface, last_rx, last_tx,
+		 cycle_key, cycle_rx, cycle_tx, total_rx, total_tx, last_seen_at, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		server.Name, server.Role, server.CountryCode, server.Host, server.TokenHash, server.BillingMode,
+		server.ResetDay, server.QuotaBytes, server.CalibrationBytes, server.CalibrationCycle,
+		server.ExpiresAt, server.Notes, server.Iface, server.LastRX, server.LastTX, server.CycleKey,
+		server.CycleRX, server.CycleTX, server.TotalRX, server.TotalTX, server.LastSeenAt, now, now,
+	)
+	if err != nil {
+		return server, normalizeWriteError(err)
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return server, err
+	}
+	return s.RemoteServer(ctx, id)
+}
+
+func (s *Store) ListRemoteServers(ctx context.Context) ([]model.RemoteServer, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+remoteServerColumns+` FROM remote_servers ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	servers := make([]model.RemoteServer, 0)
+	for rows.Next() {
+		server, err := s.scanRemoteServer(rows)
+		if err != nil {
+			return nil, err
+		}
+		servers = append(servers, server)
+	}
+	return servers, rows.Err()
+}
+
+func (s *Store) RemoteServer(ctx context.Context, id int64) (model.RemoteServer, error) {
+	return s.scanRemoteServer(s.db.QueryRowContext(ctx,
+		`SELECT `+remoteServerColumns+` FROM remote_servers WHERE id = ?`, id))
+}
+
+func (s *Store) RemoteServerByTokenHash(ctx context.Context, tokenHash string) (model.RemoteServer, error) {
+	return s.scanRemoteServer(s.db.QueryRowContext(ctx,
+		`SELECT `+remoteServerColumns+` FROM remote_servers WHERE token_hash = ?`, tokenHash))
+}
+
+func (s *Store) UpdateRemoteServerMeta(ctx context.Context, server model.RemoteServer) (model.RemoteServer, error) {
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE remote_servers SET name = ?, role = ?, country_code = ?, host = ?, billing_mode = ?,
+		 reset_day = ?, quota_bytes = ?, calibration_bytes = ?, calibration_cycle = ?, expires_at = ?,
+		 notes = ?, updated_at = ? WHERE id = ?`,
+		server.Name, server.Role, server.CountryCode, server.Host, server.BillingMode, server.ResetDay,
+		server.QuotaBytes, server.CalibrationBytes, server.CalibrationCycle, server.ExpiresAt,
+		server.Notes, time.Now().Unix(), server.ID,
+	)
+	if err != nil {
+		return server, normalizeWriteError(err)
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return server, sql.ErrNoRows
+	}
+	return s.RemoteServer(ctx, server.ID)
+}
+
+func (s *Store) UpdateRemoteServerTokenHash(ctx context.Context, id int64, tokenHash string) error {
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE remote_servers SET token_hash = ?, updated_at = ? WHERE id = ?`,
+		tokenHash, time.Now().Unix(), id)
+	if err != nil {
+		return normalizeWriteError(err)
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// SaveRemoteServerTrafficState 只写回流量与心跳字段，不触碰用户编辑的元信息。
+func (s *Store) SaveRemoteServerTrafficState(ctx context.Context, server model.RemoteServer) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE remote_servers SET iface = ?, last_rx = ?, last_tx = ?, cycle_key = ?, cycle_rx = ?,
+		 cycle_tx = ?, total_rx = ?, total_tx = ?, last_seen_at = ? WHERE id = ?`,
+		server.Iface, server.LastRX, server.LastTX, server.CycleKey, server.CycleRX, server.CycleTX,
+		server.TotalRX, server.TotalTX, server.LastSeenAt, server.ID,
+	)
+	return err
+}
+
+func (s *Store) DeleteRemoteServer(ctx context.Context, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM service_monitors WHERE server_id = ?`, id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM remote_servers WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return sql.ErrNoRows
+	}
+	return tx.Commit()
+}
+
+const serviceMonitorColumns = `id, server_id, name, kind, target, expected_status, interval_sec,
+	timeout_sec, enabled, last_status, last_latency_ms, last_http_code, cert_days_left, last_error,
+	last_checked_at, created_at, updated_at`
+
+func (s *Store) scanServiceMonitor(row scanner) (model.ServiceMonitor, error) {
+	var monitor model.ServiceMonitor
+	var enabled int
+	var createdAt, updatedAt int64
+	err := row.Scan(
+		&monitor.ID, &monitor.ServerID, &monitor.Name, &monitor.Kind, &monitor.Target,
+		&monitor.ExpectedStatus, &monitor.IntervalSec, &monitor.TimeoutSec, &enabled,
+		&monitor.LastStatus, &monitor.LastLatencyMs, &monitor.LastHTTPCode, &monitor.CertDaysLeft,
+		&monitor.LastError, &monitor.LastCheckedAt, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return monitor, err
+	}
+	monitor.Enabled = enabled == 1
+	monitor.CreatedAt = time.Unix(createdAt, 0).UTC()
+	monitor.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+	return monitor, nil
+}
+
+func (s *Store) ListServiceMonitors(ctx context.Context) ([]model.ServiceMonitor, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+serviceMonitorColumns+` FROM service_monitors ORDER BY server_id, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	monitors := make([]model.ServiceMonitor, 0)
+	for rows.Next() {
+		monitor, err := s.scanServiceMonitor(rows)
+		if err != nil {
+			return nil, err
+		}
+		monitors = append(monitors, monitor)
+	}
+	return monitors, rows.Err()
+}
+
+func (s *Store) ServiceMonitor(ctx context.Context, id int64) (model.ServiceMonitor, error) {
+	return s.scanServiceMonitor(s.db.QueryRowContext(ctx,
+		`SELECT `+serviceMonitorColumns+` FROM service_monitors WHERE id = ?`, id))
+}
+
+func (s *Store) CreateServiceMonitor(ctx context.Context, monitor model.ServiceMonitor) (model.ServiceMonitor, error) {
+	now := time.Now().Unix()
+	result, err := s.db.ExecContext(ctx,
+		`INSERT INTO service_monitors(server_id, name, kind, target, expected_status, interval_sec,
+		 timeout_sec, enabled, last_status, last_latency_ms, last_http_code, cert_days_left,
+		 last_error, last_checked_at, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, -1, '', 0, ?, ?)`,
+		monitor.ServerID, monitor.Name, monitor.Kind, monitor.Target, monitor.ExpectedStatus,
+		monitor.IntervalSec, monitor.TimeoutSec, boolInt(monitor.Enabled),
+		model.MonitorStatusUnknown, now, now,
+	)
+	if err != nil {
+		return monitor, normalizeWriteError(err)
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return monitor, err
+	}
+	return s.ServiceMonitor(ctx, id)
+}
+
+func (s *Store) UpdateServiceMonitor(ctx context.Context, monitor model.ServiceMonitor) (model.ServiceMonitor, error) {
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE service_monitors SET server_id = ?, name = ?, kind = ?, target = ?,
+		 expected_status = ?, interval_sec = ?, timeout_sec = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+		monitor.ServerID, monitor.Name, monitor.Kind, monitor.Target, monitor.ExpectedStatus,
+		monitor.IntervalSec, monitor.TimeoutSec, boolInt(monitor.Enabled), time.Now().Unix(), monitor.ID,
+	)
+	if err != nil {
+		return monitor, normalizeWriteError(err)
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return monitor, sql.ErrNoRows
+	}
+	return s.ServiceMonitor(ctx, monitor.ID)
+}
+
+func (s *Store) DeleteServiceMonitor(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM service_monitors WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) UpdateServiceMonitorResult(
+	ctx context.Context,
+	id int64,
+	status string,
+	latencyMs, httpCode, certDaysLeft int,
+	lastError string,
+	checkedAt int64,
+) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE service_monitors SET last_status = ?, last_latency_ms = ?, last_http_code = ?,
+		 cert_days_left = ?, last_error = ?, last_checked_at = ? WHERE id = ?`,
+		status, latencyMs, httpCode, certDaysLeft, lastError, checkedAt, id,
 	)
 	return err
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive } from "vue";
 import { defaultRealityTarget, realityTargets } from "../realityTargets";
 import DropdownField from "./DropdownField.vue";
 
@@ -21,11 +21,18 @@ const emit = defineEmits<{ close: []; submit: [payloads: Record<string, unknown>
 
 const protocolMissing = (protocol: string) => !props.existingProtocols.includes(protocol);
 
+const initialPorts = (() => {
+  let cursor = props.nextPort;
+  return {
+    reality: protocolMissing("vless_reality") ? cursor++ : undefined,
+    hysteria: protocolMissing("hysteria2") ? cursor++ : undefined
+  };
+})();
+
 const form = reactive({
   serverName: props.serverName || "J-UI",
-  realityPort: props.nextPort,
-  hysteriaPort: props.nextPort + Number(protocolMissing("vless_reality")),
-  tuicPort: props.nextPort + Number(protocolMissing("vless_reality")) + Number(protocolMissing("hysteria2")),
+  realityPort: initialPorts.reality,
+  hysteriaPort: initialPorts.hysteria,
   certificateDomain: props.certificateServerName || props.publicHost || "",
   realityTarget: defaultRealityTarget,
   enabled: true
@@ -33,12 +40,17 @@ const form = reactive({
 
 const existingProtocolSet = computed(() => new Set(props.existingProtocols));
 const presets = computed(() => [
-  { id: "vless_reality", name: `${form.serverName.trim()}丨XTLS-Reality_${form.realityPort}`, network: "TCP" },
-  { id: "hysteria2", name: `${form.serverName.trim()}丨Hysteria2_${form.hysteriaPort}`, network: "UDP" },
-  { id: "tuic", name: `${form.serverName.trim()}丨TUIC_${form.tuicPort}`, network: "UDP" }
+  { id: "vless_reality", label: "Reality", port: form.realityPort ?? "—", name: `${form.serverName.trim()}丨XTLS-Reality_${form.realityPort ?? "—"}`, network: "TCP" },
+  { id: "hysteria2", label: "Hysteria2", port: form.hysteriaPort ?? "—", name: `${form.serverName.trim()}丨Hysteria2_${form.hysteriaPort ?? "—"}`, network: "UDP" }
 ].map(preset => ({ ...preset, exists: existingProtocolSet.value.has(preset.id) })));
 const missingCount = computed(() => presets.value.filter(preset => !preset.exists).length);
 const tr = (chinese: string, english: string) => props.language === "en" ? english : chinese;
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") emit("close");
+}
+onMounted(() => window.addEventListener("keydown", onKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 
 function submit() {
   const serverName = form.serverName.trim();
@@ -66,12 +78,6 @@ function submit() {
       protocol: "hysteria2", listen: "0.0.0.0", port: Number(form.hysteriaPort),
       enabled: form.enabled, clientName: "default", publicHostOverride: "",
       settings: { ...certificate }, outboundId: null
-    },
-    {
-      name: `${serverName}丨TUIC_${form.tuicPort}`,
-      protocol: "tuic", listen: "0.0.0.0", port: Number(form.tuicPort),
-      enabled: form.enabled, clientName: "default", publicHostOverride: "",
-      settings: { ...certificate }, outboundId: null
     }
   ].filter(payload => !existingProtocolSet.value.has(payload.protocol));
   if (payloads.length) emit("submit", payloads);
@@ -80,93 +86,369 @@ function submit() {
 
 <template>
   <div class="preset-backdrop" :class="`theme-${theme}`" @click.self="emit('close')">
-    <form class="preset-modal" @submit.prevent="submit">
-      <header>
-        <div><h2>{{ tr("一键创建常用节点", "Create Common Nodes") }}</h2><p>{{ tr("一次生成 Reality、Hysteria2 与 TUIC。", "Create Reality, Hysteria2, and TUIC in one batch.") }}</p></div>
-        <button type="button" :aria-label="tr('关闭', 'Close')" @click="emit('close')">×</button>
+    <form class="preset-modal" role="dialog" aria-modal="true" aria-labelledby="common-nodes-title" @submit.prevent="submit">
+      <header class="preset-header">
+        <div class="preset-heading">
+          <h2 id="common-nodes-title">{{ tr("一键创建常用节点", "Create Common Nodes") }}</h2>
+          <p>{{ tr("一次生成 Reality 与 Hysteria2。", "Create Reality and Hysteria2 in one batch.") }}</p>
+        </div>
+        <button class="preset-close" type="button" :aria-label="tr('关闭', 'Close')" :title="tr('关闭', 'Close')" @click="emit('close')">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+        </button>
       </header>
 
       <div class="preset-body">
-        <section>
-          <h3>{{ tr("命名与端口", "Names & Ports") }}</h3>
-          <label>{{ tr("服务器名", "Server Name") }}<input v-model="form.serverName" placeholder="J-UI" required><small>{{ tr("节点名称格式：服务器名丨协议名_端口", "Format: Server丨Protocol_Port") }}</small></label>
-          <div class="port-grid">
-            <label>Reality<input v-model.number="form.realityPort" type="number" min="1" max="65535" required></label>
-            <label>Hysteria2<input v-model.number="form.hysteriaPort" type="number" min="1" max="65535" required></label>
-            <label>TUIC<input v-model.number="form.tuicPort" type="number" min="1" max="65535" required></label>
+        <section class="preset-config">
+          <span class="section-label">{{ tr("基础配置", "Basic") }}</span>
+          <div class="preset-grid">
+            <label class="preset-field">{{ tr("服务器名", "Server Name") }}<input v-model="form.serverName" placeholder="J-UI" required></label>
+            <label class="preset-field">{{ tr("证书域名 / SNI", "Certificate Domain / SNI") }}<input v-model="form.certificateDomain" placeholder="node.example.com" required></label>
           </div>
-          <label>{{ tr("Reality 伪装目标", "Reality Target") }}
+
+          <div class="port-grid">
+            <label class="preset-field">
+              <span class="port-label">Reality <span class="net-tag">TCP</span><span v-if="existingProtocolSet.has('vless_reality')" class="existing-badge">{{ tr("已有", "Existing") }}</span></span>
+              <input v-model.number="form.realityPort" type="number" min="1" max="65535" :disabled="existingProtocolSet.has('vless_reality')" :required="!existingProtocolSet.has('vless_reality')" :placeholder="existingProtocolSet.has('vless_reality') ? tr('已有', 'Existing') : ''">
+            </label>
+            <label class="preset-field">
+              <span class="port-label">Hysteria2 <span class="net-tag">UDP</span><span v-if="existingProtocolSet.has('hysteria2')" class="existing-badge">{{ tr("已有", "Existing") }}</span></span>
+              <input v-model.number="form.hysteriaPort" type="number" min="1" max="65535" :disabled="existingProtocolSet.has('hysteria2')" :required="!existingProtocolSet.has('hysteria2')" :placeholder="existingProtocolSet.has('hysteria2') ? tr('已有', 'Existing') : ''">
+            </label>
+          </div>
+
+          <label class="preset-field">
+            <span>{{ tr("Reality 伪装目标", "Reality Target") }}</span>
             <DropdownField v-model="form.realityTarget" :options="realityTargets" :theme="theme" :language="language" menu-id="common-reality-target-menu" :placeholder="defaultRealityTarget" editable required menu-placement="top" :menu-note="tr('也可以直接输入其他目标域名', 'You may also enter another target domain')" :trigger-label="tr('常用 Reality 目标', 'common Reality targets')" />
+          </label>
+
+          <div class="cert-hint">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>
+            <span>{{ tr("Hysteria2 使用当前域名的 Let's Encrypt 证书；演示环境自动生成校验用自签证书，正式部署不会静默生成假证书。", "Hysteria2 uses the current domain's Let's Encrypt certificate; the demo environment generates a self-signed certificate for validation only, and production never silently creates a fake certificate.") }}</span>
+          </div>
+
+          <label class="preset-toggle">
+            <span class="preset-toggle-label">{{ tr("创建后立即启用全部节点", "Enable all nodes after creation") }}</span>
+            <input v-model="form.enabled" type="checkbox">
           </label>
         </section>
 
-        <section>
-          <h3>{{ tr("TLS 证书", "TLS Certificate") }}</h3>
-          <p>{{ tr("Hysteria2 与 TUIC 共用证书。J-UI 会优先使用当前 VPS 域名已有的 Let's Encrypt 证书。", "Hysteria2 and TUIC share a certificate. J-UI prefers an existing Let's Encrypt certificate for the current VPS domain.") }}</p>
-          <label>{{ tr("证书域名 / SNI", "Certificate Domain / SNI") }}<input v-model="form.certificateDomain" placeholder="node.example.com" required></label>
-          <p class="certificate-note">{{ tr("当前演示环境会自动生成仅用于配置校验的自签名证书；正式部署不会静默生成假证书。", "The demo environment creates a self-signed certificate for validation only; production never creates a fake certificate silently.") }}</p>
-          <label class="toggle"><input v-model="form.enabled" type="checkbox"><span>{{ tr("创建后立即启用全部节点", "Enable all nodes after creation") }}</span></label>
-        </section>
-
-        <aside>
-          <h3>{{ missingCount ? (language === "en" ? `${missingCount} nodes will be created` : `将创建 ${missingCount} 个节点`) : tr("常用节点已齐全", "All common nodes exist") }}</h3>
-          <div v-for="preset in presets" :key="preset.id" :class="{ skipped: preset.exists }">
-            <strong>{{ preset.name }}</strong>
-            <small>{{ preset.network }} · {{ preset.exists ? tr("已存在，将跳过", "Already exists; skipped") : tr("等待创建", "Pending") }}</small>
+        <aside class="preset-preview">
+          <div class="preset-preview-head">
+            <h3>{{ missingCount ? (language === "en" ? `${missingCount} nodes will be created` : `将创建 ${missingCount} 个节点`) : tr("常用节点已齐全", "All common nodes exist") }}</h3>
+            <span class="preset-count" :class="{ complete: !missingCount }">{{ missingCount }} / 2</span>
           </div>
-          <p v-if="missingCount" class="rollback-note">{{ tr("任一节点失败时，J-UI 会删除本批次已经创建的节点。", "If any node fails, J-UI deletes nodes already created in this batch.") }}</p>
-          <p v-else class="complete-note">{{ tr("Reality、Hysteria2 与 TUIC 均已存在，无需重复创建。", "Reality, Hysteria2, and TUIC already exist.") }}</p>
+          <div v-for="preset in presets" :key="preset.id" class="preset-item" :class="{ skipped: preset.exists }">
+            <div class="preset-item-top">
+              <span class="preset-protocol">{{ preset.label }}</span>
+              <span class="preset-net">{{ preset.network }}</span>
+              <span class="preset-status" :class="preset.exists ? 'skip' : 'wait'">{{ preset.exists ? tr("已存在，将跳过", "Already exists; skipped") : tr("等待创建", "Pending") }}</span>
+            </div>
+            <strong>{{ preset.name }}</strong>
+          </div>
+          <p v-if="missingCount" class="preset-note rollback-note">{{ tr("任一节点失败时，J-UI 会删除本批次已经创建的节点。", "If any node fails, J-UI deletes nodes already created in this batch.") }}</p>
+          <p v-else class="preset-note complete-note">{{ tr("Reality 与 Hysteria2 均已存在，无需重复创建。", "Reality and Hysteria2 already exist.") }}</p>
         </aside>
       </div>
 
-      <footer>
-        <p v-if="error">{{ error }}</p>
-        <div><button type="button" @click="emit('close')">{{ tr("取消", "Cancel") }}</button><button class="deploy" type="submit" :disabled="submitting || !missingCount">{{ submitting ? tr("正在创建并校验…", "Creating and validating…") : missingCount ? (language === "en" ? `Create ${missingCount} missing nodes` : `创建 ${missingCount} 个缺失节点`) : tr("无需创建", "Nothing to create") }}</button></div>
+      <footer class="preset-footer">
+        <p v-if="error" class="preset-footer-note error">{{ error }}</p>
+        <p v-else class="preset-footer-note">{{ tr("节点命名：服务器名丨协议名_端口", "Node naming: Server丨Protocol_Port") }}</p>
+        <div class="preset-actions">
+          <button class="preset-cancel" type="button" @click="emit('close')">{{ tr("取消", "Cancel") }}</button>
+          <button class="deploy" type="submit" :disabled="submitting || !missingCount">{{ submitting ? tr("正在创建并校验…", "Creating and validating…") : missingCount ? (language === "en" ? `Create ${missingCount} missing nodes` : `创建 ${missingCount} 个缺失节点`) : tr("无需创建", "Nothing to create") }}</button>
+        </div>
       </footer>
     </form>
   </div>
 </template>
 
 <style scoped>
-.preset-backdrop { position: fixed; inset: 0; z-index: 31; overflow-y: auto; padding: 28px; background: rgba(2, 8, 16, .9); backdrop-filter: blur(10px); }
-.preset-modal { width: min(1120px, 100%); margin: auto; overflow: visible; color: #dbe7f5; border: 1px solid #1e3b53; border-radius: 18px; background: #081522; box-shadow: 0 30px 100px rgba(0,0,0,.48); }
-header, footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 28px 34px; background: linear-gradient(120deg, #0d2637, #0a1928); }
-header { border-bottom: 1px solid #183149; } footer { align-items: center; border-top: 1px solid #183149; }
-header h2 { margin: 6px 0; color: #f8fafc; font-size: 29px; } header p, section p { margin: 0; color: #7890a5; font-size: 13px; }
-button { min-height: 38px; padding: 0 15px; color: #cbd5e1; border: 0; border-radius: 9px; background: #0b1c2b; } header button { width: 38px; padding: 0; font-size: 24px; }
-.preset-body { display: grid; grid-template-columns: 1fr 1fr 300px; gap: 0; }
-section, aside { padding: 28px 30px; border-right: 1px solid #183149; } aside { grid-column: 3; grid-row: 1; border-right: 0; background: #091827; }
-h3 { margin: 0 0 18px; color: #eef7ff; font-size: 18px; }
-label { display: grid; gap: 7px; margin-top: 16px; color: #9db0c1; font-size: 12px; font-weight: 750; }
-input { width: 100%; min-height: 42px; padding: 0 13px; color: #e7f3ff; border: 1px solid #234158; border-radius: 9px; background: #07131f; }
-small { color: #668096; font-weight: 500; }
-.port-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; }
-.toggle { display: flex; align-items: center; gap: 10px; }.toggle input { width: 16px; min-height: 16px; }
-.certificate-note { margin-top: 16px; padding: 12px; border: 1px solid #29465d; border-radius: 9px; background: #0b1c2b; }
-aside > div { display: grid; gap: 5px; padding: 13px 0; border-bottom: 1px solid #173047; } aside strong { color: #e8f4ff; font-size: 13px; overflow-wrap: anywhere; }
-.skipped { opacity: .55; }.skipped small { color: #94a3b8; }
-.rollback-note { margin-top: 20px; padding: 13px; color: #fcd34d; border: 1px solid #6b531b; border-radius: 9px; background: #2a220d; }
-.complete-note { margin-top: 20px; padding: 13px; color: #86efac; border: 1px solid #23683b; border-radius: 9px; background: #0b2919; }
-footer > p { margin: 0; color: #fda4af; } footer > div { display: flex; gap: 10px; margin-left: auto; }.deploy { color: #fff; background: #7258ed; }
-@media (max-width: 820px) { .preset-backdrop { padding: 10px; }.preset-body { grid-template-columns: 1fr; } section, aside { grid-column: 1; grid-row: auto; border-right: 0; border-top: 1px solid #183149; }.port-grid { grid-template-columns: 1fr; } footer { align-items: stretch; flex-direction: column; } }
+.preset-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  display: grid;
+  place-items: center;
+  overflow-y: auto;
+  padding: 24px;
+  background: rgba(15, 23, 42, .48);
+}
+.preset-modal {
+  width: min(760px, 100%);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-modal);
+  overflow: visible;
+  color: var(--text-primary);
+}
+.preset-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.preset-heading { min-width: 0; }
+.preset-heading h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.3; color: var(--text-primary); }
+.preset-heading p { margin: 4px 0 0; font-size: 12px; color: var(--text-muted); }
+.preset-close {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+}
+.preset-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+.preset-close svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 
-.preset-backdrop.theme-light { background: rgba(71, 85, 105, .36); }
-.theme-light .preset-modal { color: #475569; border-color: #dbe3ee; background: #fff; box-shadow: 0 30px 100px rgba(71, 85, 105, .28); }
-.theme-light header, .theme-light footer { background: linear-gradient(120deg, #f8fafc, #eef2ff); }
-.theme-light header { border-bottom-color: #dbe3ee; }
-.theme-light footer { border-top-color: #dbe3ee; }
-.theme-light header h2, .theme-light h3 { color: #1e293b; }
-.theme-light header p, .theme-light section p { color: #64748b; }
-.theme-light button { color: #475569; background: #eef2f7; }
-.theme-light section, .theme-light aside { border-color: #dbe3ee; }
-.theme-light aside { background: #f8fafc; }
-.theme-light label { color: #475569; }
-.theme-light input { color: #1e293b; border-color: #cbd5e1; background: #fff; }
-.theme-light small { color: #64748b; }
-.theme-light .certificate-note { border-color: #dbe3ee; background: #f8fafc; }
-.theme-light aside > div { border-bottom-color: #e2e8f0; }
-.theme-light aside strong { color: #334155; }
-.theme-light .rollback-note { color: #92400e; border-color: #fcd34d; background: #fffbeb; }
-.theme-light .complete-note { color: #166534; border-color: #86efac; background: #f0fdf4; }
-.theme-light .deploy { color: #fff; background: #7258ed; }
+.preset-body { display: grid; grid-template-columns: minmax(0, 1.3fr) 268px; align-items: stretch; }
+.preset-config {
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.section-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.preset-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.port-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.preset-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.port-label { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
+.net-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  padding: 1px 4px;
+  line-height: 1.4;
+}
+.existing-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-pill);
+  padding: 1px 6px;
+  line-height: 1.4;
+}
+.preset-modal .preset-field input {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.preset-modal .preset-field input:focus { border-color: var(--accent); }
+.preset-modal .preset-field input:disabled {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  cursor: not-allowed;
+  opacity: 1;
+}
+.preset-modal .preset-field input::placeholder { color: var(--text-muted); }
+.preset-modal :deep(.dropdown-field input) {
+  height: 34px;
+  padding: 0 40px 0 10px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.preset-modal :deep(.dropdown-field input:focus) { border-color: var(--accent); }
+
+.cert-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.cert-hint svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  margin-top: 2px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.cert-hint span { min-width: 0; }
+
+.preset-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  cursor: pointer;
+}
+.preset-toggle-label { font-size: 13px; font-weight: 500; color: var(--text-primary); }
+.preset-toggle input {
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  flex: 0 0 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.preset-preview {
+  padding: 20px;
+  background: var(--bg-subtle);
+  border-left: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.preset-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.preset-preview-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.preset-count {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.preset-count.complete { background: var(--ok-soft); color: var(--ok); }
+.preset-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.preset-item.skipped { opacity: .6; }
+.preset-item-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.preset-protocol { font-size: 13px; font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.preset-net {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  padding: 1px 4px;
+  line-height: 1.4;
+}
+.preset-status {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: var(--radius-pill);
+  padding: 1px 6px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.preset-status.wait { background: var(--ok-soft); color: var(--ok); }
+.preset-status.skip { background: var(--bg-subtle); color: var(--text-muted); }
+.preset-item strong {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.preset-note {
+  margin-top: auto;
+  margin-bottom: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.preset-note.rollback-note { background: var(--warn-soft); color: var(--warn-text); }
+.preset-note.complete-note { background: var(--ok-soft); color: var(--ok); }
+
+.preset-footer {
+  padding: 12px 24px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+.preset-footer-note { margin: 0; min-width: 0; font-size: 12px; color: var(--text-muted); }
+.preset-footer-note.error { color: var(--err); }
+.preset-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
+.preset-cancel {
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+.preset-cancel:hover { background: var(--bg-hover); color: var(--text-primary); }
+.deploy {
+  height: 34px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+.deploy:hover { background: var(--btn-primary-hover); }
+.deploy:disabled { opacity: .5; cursor: not-allowed; }
+
+@media (max-width: 760px) {
+  .preset-backdrop { padding: 12px; }
+  .preset-body { grid-template-columns: minmax(0, 1fr); }
+  .preset-config { padding: 16px; }
+  .preset-preview { padding: 16px; border-left: 0; border-top: 1px solid var(--border-subtle); }
+  .preset-header, .preset-footer { padding-left: 16px; padding-right: 16px; }
+  .preset-footer { align-items: stretch; flex-direction: column; }
+  .preset-actions { margin-left: 0; justify-content: flex-end; }
+}
+@media (max-width: 560px) {
+  .preset-grid, .port-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

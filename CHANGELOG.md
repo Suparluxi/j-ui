@@ -2,6 +2,28 @@
 
 本文件记录 J-UI 的版本变更历史，版本号遵循语义化版本规范。
 
+## [v2.0.0] - 2027-01-02
+
+### 重大升级与全新界面（Major UI Overhaul）
+- **锁定视口单页控制台**：重构为 12 列三行桌面端单页工作台（流量与订阅、我的节点、服务器机群、业务心跳、分流与出口、实时网络趋势、运行动态），浅色 / 深色双主题统一设计令牌（覆盖节点配置弹窗、AI 落地分流、系统设置与国家 SVG 国旗图标），桌面端无需整页杂乱滚动，窄屏与移动端自动切换为卡片流布局。
+
+### 新增
+- **多机纯探针与资产账本（Multi-Node Probe & Fleet Ledger）**：保持安全优先的**纯探针定位**——采用单向 HTTPS 主动上报，主控不保存任何被控机 SSH 私钥、被控机无需开放额外入站端口、无远程控制面或命令下发。
+  - 新增仅依赖 Go 标准库的零依赖独立二进制 **`j-ui-agent`**（常驻内存约 5–8 MB），采集 CPU、负载、内存、磁盘、主公网网卡流量与主控下发的 `watchUnits`（`systemd` 状态），失败时指数退避（15s → 30s → 60s）且日志绝不输出 Token；同步提供 `deploy/j-ui-agent.service`、`scripts/install-agent.sh` 及 GitHub Release 双端打包。
+  - 首页「服务器机群」统一展示本机与远程节点在线状态、系统资源、跨重启月度流量与一次性校准、实时网速、到期倒计时与远程服务状态。
+  - 新增 `POST /api/v1/agent/report`（Bearer Token 鉴权、数据库仅存 SHA-256 哈希、按来源 IP + Token 限流）、全套 `/api/v1/fleet/*` 管理接口及 SSE `event: fleet` 实时推送。
+- **业务心跳监控（Service Heartbeats）**：支持 `http`（含 HTTPS TLS 证书剩余天数提取与 ≤ 7 天降级预警）、`tcp` 与本机/远程 `systemd` 探针，后台 10s 调度、最大并发 4，支持手动立即检测与异常项置顶。
+- **主动告警推送引擎（Telegram Bot + 签名 Webhook）**：系统设置新增「告警通知」页签，覆盖 5 类核心事件（业务心跳故障/恢复、TLS 证书 ≤ 7 天预警与续签恢复、远程服务器离线/恢复、月流量达 80%/95%、静态代理出口探活失败/恢复）。凭据经实例密钥加密存储且绝不回显或写入日志；支持 `X-JUI-Signature-256` HMAC-SHA256 验签与重定向拒绝、冷却去重、warning → critical 升级提醒、恢复秒推及「发送测试通知」连通性校验。
+- **万能订阅 User-Agent 自适应与浏览器状态页**：`GET /sub/{token}` 在未指定 `?format=` 或传 `?format=auto` 时按客户端 `User-Agent` 自动返回 Clash/Mihomo YAML、sing-box JSON、Shadowrocket、v2rayN 或 Base64（保留 `?format=` 100% 向后兼容），下发标准 `Subscription-Userinfo`、`Profile-Title` 与 `Vary` 响应头；直接在浏览器打开订阅地址时渲染带每请求 CSP nonce 与暗色模式适配的只读状态页（展示本月流量进度、重置日、可用节点数、一键复制与指定格式下载）。
+
+### 优化
+- **流量与订阅卡片 / 二维码弹窗**：默认首选新增「自动 / Auto」万能订阅项，保留 Clash 分流、Clash 全局、小火箭、v2rayN、sing-box 五种显式快捷入口及实时 YAML 预览。
+- **设置弹窗与交互细节**：操作按钮保持默认无边框规范，节点表单与 AI 落地分流弹窗全面接入统一设计变量，国家选择器升级为内联 SVG 国旗。
+
+### 数据库与升级说明
+- SQLite schema 迁移至 **v12**，新增 `remote_servers` 与 `service_monitors` 表；告警配置经加密存放在 `system_settings`（无需额外建表）；备份/恢复校验上限同步升至 v12。
+- 支持从 `v1.2.0` 平滑升级，原有节点、订阅 Token 与历史流量累计自动保留。
+
 ## [v1.2.0] - 2026-12-30
 
 ### 重大变更

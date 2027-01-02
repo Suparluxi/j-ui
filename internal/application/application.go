@@ -25,9 +25,11 @@ import (
 	"github.com/Suparluxi/j-ui/internal/engine"
 	"github.com/Suparluxi/j-ui/internal/exitcheck"
 	"github.com/Suparluxi/j-ui/internal/firewall"
+	"github.com/Suparluxi/j-ui/internal/fleet"
 	"github.com/Suparluxi/j-ui/internal/model"
 	"github.com/Suparluxi/j-ui/internal/monitor"
 	nodeservice "github.com/Suparluxi/j-ui/internal/node"
+	"github.com/Suparluxi/j-ui/internal/notify"
 	"github.com/Suparluxi/j-ui/internal/secure"
 	"github.com/Suparluxi/j-ui/internal/subscription"
 	"gopkg.in/yaml.v3"
@@ -39,6 +41,8 @@ type Application struct {
 	Store        *database.Store
 	Nodes        *nodeservice.Service
 	Monitor      *monitor.Service
+	Fleet        *fleet.Service
+	Notify       *notify.Service
 	Credentials  *Credentials
 }
 
@@ -143,8 +147,15 @@ func open(ctx context.Context, cfg config.Config, allowBootstrap bool) (*Applica
 	}
 	authService := auth.NewService(store, cfg.SessionTTL)
 	subscriptionService := subscription.NewService(store, sealer)
+	notifyService := notify.NewService(store, api.Version)
+	notifyService.Start()
+	nodeService.SetNotifier(notifyService)
 	monitorService := monitor.NewService(store, proxyEngine)
+	monitorService.SetNotifier(notifyService)
 	monitorService.Start()
+	fleetService := fleet.NewService(store, cfg.MockEngine)
+	fleetService.SetNotifier(notifyService)
+	fleetService.Start()
 	createBackup := func(ctx context.Context, destination string) error {
 		if err := store.IntegrityCheck(ctx); err != nil {
 			return err
@@ -242,10 +253,13 @@ func open(ctx context.Context, cfg config.Config, allowBootstrap bool) (*Applica
 		Store:       store,
 		Nodes:       nodeService,
 		Monitor:     monitorService,
+		Fleet:       fleetService,
+		Notify:      notifyService,
 		Credentials: credentials,
 		Dependencies: api.Dependencies{
 			Store: store, Auth: authService, Nodes: nodeService,
-			Subscriptions: subscriptionService, Monitor: monitorService,
+			Subscriptions: subscriptionService, Monitor: monitorService, Fleet: fleetService,
+			Notify:                 notifyService,
 			MockMode:               cfg.MockEngine,
 			VerifyHTTPSIngress:     verifyHTTPSIngress,
 			VerifyCloudflareTunnel: verifyCloudflareTunnel,
@@ -402,8 +416,14 @@ func cloudflaredOriginPort(service string) (int, bool) {
 }
 
 func (a *Application) Close() error {
+	if a.Fleet != nil {
+		a.Fleet.Close()
+	}
 	if a.Monitor != nil {
 		a.Monitor.Close()
+	}
+	if a.Notify != nil {
+		a.Notify.Close()
 	}
 	return a.Store.Close()
 }

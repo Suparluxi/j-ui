@@ -143,48 +143,48 @@ onMounted(load);
     </div>
     <p v-if="error" class="alert error" role="alert">{{ error }}</p>
     <p v-if="notice" class="alert success" role="status">{{ notice }}</p>
-    <form v-if="tab === 'guide' && landing" @submit.prevent="saveLanding">
+    <form v-if="tab === 'guide' && landing" class="landing-form" @submit.prevent="saveLanding">
       <p class="landing-state" role="status">{{ landing.enabled ? tr("AI 分流：已启用", "AI routing: enabled") : tr("AI 分流：未启用", "AI routing: disabled") }} · {{ landing.configured ? tr("落地出口：已配置", "Landing exit: configured") : tr("落地出口：未配置", "Landing exit: not configured") }}</p>
-      <p>{{ tr("适用范围：本机所有已启用的常规入口协议；专用出口及临时住宅节点保留原有路由。新建的常规入口自动加入。", "Scope: all enabled regular inbounds on this server. Dedicated exits and temporary residential nodes retain their routes. New regular inbounds are included automatically.") }}</p>
+      <p class="landing-scope">{{ tr("适用于本机所有已启用的常规入口协议（住宅出口保留原路由）。", "Applies to all enabled regular inbounds (residential exits keep their routes).") }}</p>
       <p v-if="landing.enabled && landing.inboundId" class="landing-migration-note" role="status">{{ tr("现有配置仍只作用于旧入口。保存并应用后才扩展到所有常规入口。", "Existing routing still applies only to the previous inbound. Save and apply to expand it to all regular inbounds.") }}</p>
-      <p>{{ tr("填写落地机参数并生成一键脚本。审查后在目标 VPS 上运行，再将输出的六行连接信息粘贴回来；客户端仍只连接当前中转节点。", "Set the landing parameters and generate one complete script. Review and run it on the target VPS, then paste the six connection detail lines it returns here; clients continue connecting only to the current relay.") }}</p>
-      <details class="landing-port-guide" open>
-        <summary>{{ tr("端口映射设置", "Port mapping") }}</summary>
-        <p>{{ tr("普通公网 VPS 默认使用 TCP 14443；NAT VPS 分别填写服务商分配的公网端口和落地机本机监听端口。", "A regular public VPS defaults to TCP 14443; on a NAT VPS, enter the provider-assigned public port and the landing VPS local listen port separately.") }}</p>
+      <details class="landing-port-guide">
+        <summary>{{ tr("端口映射与一键脚本生成", "Port mapping & script generator") }}</summary>
+        <p class="landing-tip">{{ tr("公网 VPS 默认 TCP 14443；NAT 机分别填写服务商公网端口和本机监听端口。", "Public VPS defaults to TCP 14443; NAT VPS fills public and local listen ports separately.") }}</p>
         <div class="landing-port-fields">
           <label for="landing-public-address">{{ tr("公网 IPv4（可选）", "Public IPv4 (optional)") }}
             <input id="landing-public-address" v-model="publicAddress" type="text" inputmode="decimal" autocomplete="off" placeholder="203.0.113.10" :aria-invalid="Boolean(publicAddress && !validIPv4(publicAddress.trim()))" @input="clearGeneratedScript" />
-            <small>{{ tr("留空时由脚本自动检测，仍需核对结果。", "Leave empty to detect it automatically; verify the result.") }}</small>
+            <small>{{ tr("留空时由脚本自动检测。", "Leave empty to detect automatically.") }}</small>
           </label>
           <label for="landing-public-port">{{ tr("公网映射端口", "Public mapped port") }}
             <input id="landing-public-port" v-model="publicPort" type="text" inputmode="numeric" autocomplete="off" :aria-invalid="!validPort(publicPort)" @input="clearGeneratedScript" />
-            <small>{{ tr("香港 VPS 实际连接的端口；NAT 机填服务商分配的端口。", "Port Hong Kong connects to; use the provider-assigned port on a NAT VPS.") }}</small>
+            <small>{{ tr("中转机实际连接的端口。", "Port connected by the relay.") }}</small>
           </label>
           <label for="landing-listen-port">{{ tr("本机监听端口", "Local listen port") }}
             <input id="landing-listen-port" v-model="listenPort" type="text" inputmode="numeric" autocomplete="off" :aria-invalid="!validPort(listenPort)" @input="clearGeneratedScript" />
-            <small>{{ tr("落地机上 sing-box 监听的 TCP 端口。", "TCP port sing-box listens on locally on the landing VPS.") }}</small>
+            <small>{{ tr("落地机 sing-box 监听端口。", "Local sing-box TCP port on the landing VPS.") }}</small>
           </label>
           <label for="landing-sni">{{ tr("Reality SNI", "Reality SNI") }}
             <input id="landing-sni" v-model="sni" type="text" autocomplete="off" :aria-invalid="!validSNI(sni.trim())" @input="clearGeneratedScript" />
-            <small>{{ tr("必须是脚本可用的伪装主机名，例如 www.microsoft.com。", "Use a valid camouflage hostname, for example www.microsoft.com.") }}</small>
+            <small>{{ tr("例如 www.microsoft.com。", "e.g. www.microsoft.com.") }}</small>
           </label>
         </div>
         <p v-if="portGuideError" class="landing-port-error" role="alert">{{ portGuideError }}</p>
         <button class="primary compact" type="button" @click="generateScript" :disabled="Boolean(portGuideError) || !setupScript">{{ tr("生成一键脚本", "Generate one-click script") }}</button>
-        <p>{{ tr("如果服务商把公网端口和内网端口固定为同一个值，就把两个变量设为相同端口。如果没有 TCP 入站端口映射，不能直接使用这条 TCP 第二跳，需要服务商中转或其他隧道。", "If the provider fixes public and internal ports to the same value, set both variables to that port. Without TCP inbound port forwarding, this direct TCP second hop cannot work; use a provider relay or another tunnel.") }}</p>
       </details>
       <details v-if="generatedScript" class="landing-script" open>
         <summary>{{ tr("审查已生成的一键脚本", "Review generated one-click script") }}</summary>
         <div class="landing-script-actions"><button type="button" @click="copyScript" :title="tr('复制一键脚本', 'Copy one-click script')">{{ tr("复制一键脚本", "Copy one-click script") }}</button></div>
-        <textarea :value="generatedScript" readonly rows="18" :aria-label="tr('已生成的一键脚本', 'Generated one-click script')" />
-        <p>{{ tr("将整份脚本保存到目标 VPS，例如 landing-setup.sh，以 root 执行 bash landing-setup.sh。脚本完成后，把终端返回的六行连接信息粘贴到下方。", "Save the whole script on the target VPS, for example as landing-setup.sh, and run bash landing-setup.sh as root. Paste the six connection detail lines it returns below.") }}</p>
+        <textarea :value="generatedScript" readonly rows="10" :aria-label="tr('已生成的一键脚本', 'Generated one-click script')" />
+        <p class="landing-tip">{{ tr("保存为 landing-setup.sh 并以 root 执行，将输出的六行连接信息粘贴到下方。", "Save as landing-setup.sh, run as root, and paste the six lines below.") }}</p>
       </details>
-      <label>Landing connection details
-        <textarea v-model="details" rows="6" autocomplete="off" spellcheck="false" :placeholder="preview ? 'No real details in preview' : 'ADDR=...\nPORT=...\nUUID=...\nPUBLIC_KEY=...\nSHORT_ID=...\nSNI=...'" :disabled="preview" :required="enabled && !landing.configured" />
-        <small>Paste the six ASCII connection detail lines returned by the setup script. UUID and public key are not shown again; leave blank to retain an existing connection.</small>
+      <label class="landing-details-label">Landing connection details
+        <textarea v-model="details" rows="3" autocomplete="off" spellcheck="false" :placeholder="preview ? 'No real details in preview' : 'ADDR=...\nPORT=...\nUUID=...\nPUBLIC_KEY=...\nSHORT_ID=...\nSNI=...'" :disabled="preview" :required="enabled && !landing.configured" />
+        <small>{{ tr("粘贴脚本返回的六行连接信息；留空保持已有配置。", "Paste the six lines from the setup script; leave blank to keep existing.") }}</small>
       </label>
-      <label class="landing-toggle"><input v-model="enabled" type="checkbox" />{{ tr("启用 AI 分流", "Enable AI routing") }}</label>
-      <button class="primary compact" type="submit" :disabled="busy">{{ tr("保存并应用", "Save and apply") }}</button>
+      <div class="landing-submit-row">
+        <label class="landing-toggle"><input v-model="enabled" type="checkbox" /><span>{{ tr("启用 AI 分流", "Enable AI routing") }}</span></label>
+        <button class="primary compact" type="submit" :disabled="busy">{{ tr("保存并应用", "Save and apply") }}</button>
+      </div>
     </form>
     <div v-if="tab === 'rules' && rules">
       <div class="landing-source-settings">
@@ -211,65 +211,235 @@ onMounted(load);
 </template>
 
 <style scoped>
-.landing-panel { padding: 20px 24px 26px; }
-.landing-preview-note { margin: 0 0 12px; color: #0f766e; font-size: 12px; font-weight: 700; }
-.landing-tabs { display: flex; gap: 12px; border-bottom: 1px solid #dce3ec; }
-.landing-tabs button { padding: 10px 4px; background: transparent; color: #475569; }
-.landing-tabs button.active { color: #0f766e; border-bottom: 2px solid currentColor; }
-.landing-panel form { max-width: 860px; }
-.landing-panel p { line-height: 1.6; }
-.landing-migration-note { color: #b45309; font-weight: 600; }
-.landing-script { max-width: 860px; margin: 16px 0; }
-.landing-port-guide { max-width: 860px; margin: 16px 0; }
-.landing-script summary { width: fit-content; cursor: pointer; color: #0f766e; font-weight: 600; }
-.landing-port-guide summary { width: fit-content; cursor: pointer; color: #0f766e; font-weight: 600; }
-.landing-port-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; margin: 16px 0; }
-.landing-port-fields label { display: grid; gap: 6px; }
-.landing-port-fields input { box-sizing: border-box; width: 100%; padding: 9px 10px; border: 1px solid #dce3ec; border-radius: 6px; background: #fff; color: #1e293b; font: inherit; }
-.landing-port-fields input[aria-invalid="true"] { border-color: #dc2626; }
-.landing-port-fields small, .landing-port-guide > small { color: #64748b; font-size: 12px; line-height: 1.45; }
-.landing-port-error { color: #b91c1c; font-size: 13px; }
-.landing-script-actions { margin: 8px 0; }
-.landing-script-actions button { padding: 6px 10px; color: #0f766e; background: #e6f4f1; border: 0; border-radius: 4px; cursor: pointer; }
-.landing-script textarea, .landing-panel label > textarea { box-sizing: border-box; width: 100%; padding: 10px; border: 1px solid #dce3ec; border-radius: 6px; background: #fff; color: #1e293b; font-family: ui-monospace, monospace; resize: vertical; }
-.landing-script textarea { min-height: 220px; white-space: pre; overflow: auto; }
-.landing-script textarea:focus-visible, .landing-script-actions button:focus-visible, .landing-script summary:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
-.landing-port-fields input:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
-.landing-toggle { display: flex; align-items: center; gap: 10px; }
-.landing-toggle input { width: auto; }
-.landing-domain-list { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 5px 12px; max-height: 190px; overflow: auto; margin: 12px 0 24px; font-size: 12px; }
-.landing-domain-list span { color: #334155; }
-.landing-overrides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
-.landing-overrides textarea { width: 100%; min-height: 120px; padding: 12px; border: 1px solid #dce3ec; border-radius: 6px; resize: vertical; font: inherit; }
-.landing-source { font-size: 12px; overflow-wrap: anywhere; }
-.landing-state { font-weight: 600; color: #9a3412; }
-.landing-source-settings { max-width: 860px; margin: 18px 0; display: grid; gap: 8px; }
-.landing-source-settings input { box-sizing: border-box; width: 100%; padding: 9px 10px; border: 1px solid #dce3ec; border-radius: 6px; background: #fff; color: #1e293b; font: inherit; }
-.landing-source-settings small { color: #64748b; font-size: 12px; }
-.landing-source-actions { display: flex; gap: 12px; flex-wrap: wrap; }
-.landing-source-actions button { padding: 8px 12px; border: 0; background: #e6f4f1; color: #0f766e; cursor: pointer; }
-.landing-source-actions button:disabled { opacity: .55; cursor: default; }
-.landing-source-actions button:focus-visible, .landing-source-settings input:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
-@media (max-width: 650px) { .landing-panel { padding: 16px; } .landing-overrides, .landing-port-fields { grid-template-columns: 1fr; gap: 0; } .landing-port-fields label { margin-top: 14px; } }
-:global(html[data-theme="dark"] .landing-tabs) { border-color: #334155; }
-:global(html[data-theme="dark"] .landing-tabs button) { color: #cbd5e1; }
-:global(html[data-theme="dark"] .landing-tabs button.active) { color: #5eead4; }
-:global(html[data-theme="dark"] .landing-source),
-:global(html[data-theme="dark"] .landing-domain-list span) { color: #cbd5e1; }
-:global(html[data-theme="dark"] .landing-overrides textarea) { color: #e2e8f0; background: #111827; border-color: #334155; }
-:global(html[data-theme="dark"] .landing-source-settings input) { color: #e2e8f0; background: #111827; border-color: #334155; }
-:global(html[data-theme="dark"] .landing-source-settings small) { color: #94a3b8; }
-:global(html[data-theme="dark"] .landing-source-actions button) { color: #5eead4; background: #164e4a; }
-:global(html[data-theme="dark"] .landing-state) { color: #fbbf24; }
-:global(html[data-theme="dark"] .landing-preview-note) { color: #5eead4; }
-:global(html[data-theme="dark"] .landing-migration-note) { color: #fbbf24; }
-:global(html[data-theme="dark"] .landing-script summary),
-:global(html[data-theme="dark"] .landing-port-guide summary) { color: #5eead4; }
-:global(html[data-theme="dark"] .landing-port-fields input) { color: #e2e8f0; background: #111827; border-color: #334155; }
-:global(html[data-theme="dark"] .landing-port-fields small),
-:global(html[data-theme="dark"] .landing-port-guide > small) { color: #94a3b8; }
-:global(html[data-theme="dark"] .landing-port-error) { color: #fca5a5; }
-:global(html[data-theme="dark"] .landing-script-actions button) { color: #5eead4; background: #164e4a; }
-:global(html[data-theme="dark"] .landing-script textarea),
-:global(html[data-theme="dark"] .landing-panel label > textarea) { color: #e2e8f0; background: #111827; border-color: #334155; }
+.landing-panel {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-primary);
+}
+.landing-preview-note {
+  margin: 0;
+  color: var(--warn-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+.landing-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.landing-tabs button {
+  height: 28px;
+  padding: 0 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+.landing-tabs button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.landing-tabs button.active {
+  color: var(--accent);
+  border-bottom: 2px solid var(--accent);
+  background: transparent;
+  font-weight: 600;
+}
+.landing-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.landing-panel p {
+  margin: 0;
+  line-height: 1.5;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.landing-state {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.landing-scope,
+.landing-tip {
+  color: var(--text-muted);
+}
+.landing-migration-note {
+  color: var(--warn-text);
+  font-weight: 500;
+}
+.landing-port-guide,
+.landing-script {
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.landing-port-guide summary,
+.landing-script summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+.landing-port-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.landing-port-fields label,
+.landing-details-label,
+.landing-overrides label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.landing-port-fields input,
+.landing-source-settings input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.landing-port-fields input[aria-invalid="true"] {
+  border-color: var(--err);
+}
+.landing-port-fields small,
+.landing-details-label small,
+.landing-source-settings small {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+.landing-port-error {
+  color: var(--err);
+  font-size: 12px;
+}
+.landing-script-actions,
+.landing-source-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.landing-script-actions button,
+.landing-source-actions button:not(.primary) {
+  height: 28px;
+  padding: 0 10px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 0;
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  font-weight: 500;
+}
+.landing-script-actions button:hover,
+.landing-source-actions button:not(.primary):hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.landing-script textarea,
+.landing-panel label > textarea {
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  resize: vertical;
+}
+.landing-script textarea {
+  min-height: 140px;
+  white-space: pre;
+  overflow: auto;
+}
+.landing-submit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+.landing-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.landing-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+}
+.landing-source-settings {
+  max-width: 100%;
+  display: grid;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.landing-source-settings label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.landing-source {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.landing-domain-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 4px 8px;
+  max-height: 110px;
+  overflow: auto;
+  margin: 8px 0;
+  font-size: 12px;
+}
+.landing-domain-list span {
+  color: var(--text-secondary);
+}
+.landing-overrides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.landing-overrides textarea {
+  min-height: 84px;
+}
+@media (max-width: 600px) {
+  .landing-overrides,
+  .landing-port-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 </style>

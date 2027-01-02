@@ -124,8 +124,8 @@ func TestExplicitMigrationsAndEvents(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 11 {
-		t.Fatalf("schema version = %d, want 11", version)
+	if version != 12 {
+		t.Fatalf("schema version = %d, want 12", version)
 	}
 	if err := store.RecordEvent(context.Background(), "info", "test_event", "测试事件"); err != nil {
 		t.Fatal(err)
@@ -270,8 +270,8 @@ func TestMigrationFromRealVersionSixShape(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 11 {
-		t.Fatalf("migrated schema version = %d, want 11", version)
+	if version != 12 {
+		t.Fatalf("migrated schema version = %d, want 12", version)
 	}
 	if outbounds, err := store.ListOutbounds(context.Background()); err != nil || len(outbounds) != 0 {
 		t.Fatalf("migrated outbounds = %#v, err=%v", outbounds, err)
@@ -455,5 +455,110 @@ func TestSnapshotIncludesCommittedWALStateAndIsPrivate(t *testing.T) {
 	}
 	if host != "snapshot.example.com" {
 		t.Fatalf("snapshot public host = %q", host)
+	}
+}
+
+func TestFleetPersistenceAndCascadeDelete(t *testing.T) {
+	sealer, err := secure.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(filepath.Join(t.TempDir(), "j-ui.db"), sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	server, err := store.CreateRemoteServer(ctx, model.RemoteServer{
+		Name: "edge-tokyo", Role: "Web Edge", CountryCode: "AU", Host: "203.0.113.10",
+		TokenHash: secure.HashToken("agent-token"), BillingMode: model.TrafficBillingBidirectional,
+		ResetDay: 1, QuotaBytes: 3072 << 30, ExpiresAt: "2027-06-30",
+		CycleKey: "2026-01-01", CycleRX: 100, CycleTX: 50, TotalRX: 100, TotalTX: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.ID == 0 || server.Name != "edge-tokyo" {
+		t.Fatalf("created server = %#v", server)
+	}
+	byToken, err := store.RemoteServerByTokenHash(ctx, secure.HashToken("agent-token"))
+	if err != nil || byToken.ID != server.ID {
+		t.Fatalf("lookup by token hash = %#v err=%v", byToken, err)
+	}
+	server.Name = "Tokyo Edge"
+	server.QuotaBytes = 4096 << 30
+	updated, err := store.UpdateRemoteServerMeta(ctx, server)
+	if err != nil || updated.Name != "Tokyo Edge" || updated.QuotaBytes != 4096<<30 {
+		t.Fatalf("updated server = %#v err=%v", updated, err)
+	}
+	if err := store.UpdateRemoteServerTokenHash(ctx, server.ID, secure.HashToken("next-token")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoteServerByTokenHash(ctx, secure.HashToken("agent-token")); !IsNotFound(err) {
+		t.Fatalf("old token hash lookup err = %v, want not found", err)
+	}
+	server.CycleRX, server.CycleTX = 900, 300
+	server.LastRX, server.LastTX = 700, 200
+	server.LastSeenAt = 123456
+	if err := store.SaveRemoteServerTrafficState(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.RemoteServer(ctx, server.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.CycleRX != 900 || reloaded.CycleTX != 300 || reloaded.LastSeenAt != 123456 ||
+		reloaded.Name != "Tokyo Edge" {
+		t.Fatalf("reloaded server = %#v", reloaded)
+	}
+
+	monitor, err := store.CreateServiceMonitor(ctx, model.ServiceMonitor{
+		ServerID: server.ID, Name: "TG 机器人", Kind: model.MonitorKindSystemd,
+		Target: "tg-bot.service", ExpectedStatus: 0, IntervalSec: 60, TimeoutSec: 8, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if monitor.LastStatus != model.MonitorStatusUnknown || monitor.CertDaysLeft != -1 {
+		t.Fatalf("created monitor = %#v", monitor)
+	}
+	if err := store.UpdateServiceMonitorResult(ctx, monitor.ID, model.MonitorStatusUp, 12, 200, 74, "", 999); err != nil {
+		t.Fatal(err)
+	}
+	checked, err := store.ServiceMonitor(ctx, monitor.ID)
+	if err != nil || checked.LastStatus != model.MonitorStatusUp || checked.CertDaysLeft != 74 || checked.LastCheckedAt != 999 {
+		t.Fatalf("checked monitor = %#v err=%v", checked, err)
+	}
+	monitor.Name = "TG Bot"
+	monitor.Target = "tg-bot-2.service"
+	edited, err := store.UpdateServiceMonitor(ctx, monitor)
+	if err != nil || edited.Name != "TG Bot" || edited.Target != "tg-bot-2.service" ||
+		edited.LastStatus != model.MonitorStatusUp {
+		t.Fatalf("edited monitor = %#v err=%v", edited, err)
+	}
+	local, err := store.CreateServiceMonitor(ctx, model.ServiceMonitor{
+		Name: "Miniflux", Kind: model.MonitorKindHTTP, Target: "http://127.0.0.1:8080",
+		ExpectedStatus: 200, IntervalSec: 60, TimeoutSec: 8, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteRemoteServer(ctx, server.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoteServer(ctx, server.ID); !IsNotFound(err) {
+		t.Fatalf("deleted server err = %v, want not found", err)
+	}
+	if _, err := store.ServiceMonitor(ctx, monitor.ID); !IsNotFound(err) {
+		t.Fatalf("cascade deleted monitor err = %v, want not found", err)
+	}
+	if _, err := store.ServiceMonitor(ctx, local.ID); err != nil {
+		t.Fatalf("local monitor must survive server deletion: %v", err)
+	}
+	if err := store.DeleteServiceMonitor(ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteServiceMonitor(ctx, local.ID); !IsNotFound(err) {
+		t.Fatalf("second delete err = %v, want not found", err)
 	}
 }

@@ -1,0 +1,32 @@
+[Unit]
+Description=J-UI lightweight fleet agent
+Documentation=https://github.com/Suparluxi/j-ui
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/j-ui-agent/agent.env
+ExecStart=/usr/local/bin/j-ui-agent
+Restart=always
+RestartSec=5s
+MemoryMax=32M
+CPUQuota=10%
+TasksMax=32
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

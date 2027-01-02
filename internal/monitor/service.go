@@ -18,6 +18,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/database"
 	"github.com/Suparluxi/j-ui/internal/engine"
 	"github.com/Suparluxi/j-ui/internal/model"
+	"github.com/Suparluxi/j-ui/internal/notify"
 )
 
 const (
@@ -121,6 +122,7 @@ type Service struct {
 	cached         Snapshot
 	nowFunc        func() time.Time
 	readNetFunc    func() (string, uint64, uint64, error)
+	notifier       *notify.Service
 	stopOnce       sync.Once
 	startOnce      sync.Once
 	stopCh         chan struct{}
@@ -186,16 +188,40 @@ func (s *Service) Close() {
 	})
 }
 
+// SetNotifier 注入可选的告警通知服务，用于本机月流量配额预警。
+func (s *Service) SetNotifier(notifier *notify.Service) {
+	s.mu.Lock()
+	s.notifier = notifier
+	s.mu.Unlock()
+}
+
 func (s *Service) SampleTraffic(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	iface, rx, tx, err := s.readNetFunc()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	now := s.nowFunc()
-	_, _, err = s.syncTrafficLocked(ctx, now, iface, rx, tx, true)
-	return err
+	state, settingsDoc, err := s.syncTrafficLocked(ctx, now, iface, rx, tx, true)
+	notifier := s.notifier
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if notifier != nil && settingsDoc.QuotaBytes > 0 {
+		calibration := settingsDoc.CalibrationBytes
+		if settingsDoc.CalibrationCycle != "" && settingsDoc.CalibrationCycle != state.CycleKey {
+			calibration = 0
+		}
+		used := computeCycleUsed(state.CycleRX, state.CycleTX, calibration, settingsDoc.BillingMode)
+		label, _ := s.store.Setting(ctx, "server_name")
+		if strings.TrimSpace(label) == "" {
+			label = "本机主控"
+		}
+		notifier.EvaluateTrafficQuota("local", strings.TrimSpace(label), state.CycleKey, used, settingsDoc.QuotaBytes)
+	}
+	return nil
 }
 
 func (s *Service) TrafficSettings(ctx context.Context) (model.TrafficSettings, error) {

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,14 +22,17 @@ import (
 
 	"github.com/Suparluxi/j-ui/internal/auth"
 	"github.com/Suparluxi/j-ui/internal/database"
+	"github.com/Suparluxi/j-ui/internal/fleet"
 	"github.com/Suparluxi/j-ui/internal/model"
 	"github.com/Suparluxi/j-ui/internal/monitor"
 	nodeservice "github.com/Suparluxi/j-ui/internal/node"
+	"github.com/Suparluxi/j-ui/internal/notify"
 	"github.com/Suparluxi/j-ui/internal/problem"
+	"github.com/Suparluxi/j-ui/internal/secure"
 	"github.com/Suparluxi/j-ui/internal/subscription"
 )
 
-var Version = "1.2.0"
+var Version = "2.0.0"
 
 const countryLookupBaseURL = "https://ip.net.coffee/api/ip/lookup/"
 
@@ -38,6 +42,8 @@ type Dependencies struct {
 	Nodes                  *nodeservice.Service
 	Subscriptions          *subscription.Service
 	Monitor                *monitor.Service
+	Fleet                  *fleet.Service
+	Notify                 *notify.Service
 	MockMode               bool
 	VerifyHTTPSIngress     func(context.Context, string) error
 	VerifyCloudflareTunnel func(context.Context, string, int) (int, error)
@@ -47,10 +53,12 @@ type Dependencies struct {
 }
 
 type Handler struct {
-	frontend fs.FS
-	deps     Dependencies
-	mux      *http.ServeMux
-	settings sync.Mutex
+	frontend      fs.FS
+	deps          Dependencies
+	mux           *http.ServeMux
+	settings      sync.Mutex
+	fleetLimit    sync.Mutex
+	fleetAttempts map[string][]time.Time
 }
 
 type healthResponse struct {
@@ -119,6 +127,9 @@ func (h *Handler) routes() {
 	h.mux.Handle("PUT /api/v1/settings/outbound-strategy", h.requireAuth(http.HandlerFunc(h.setOutboundStrategy)))
 	h.mux.Handle("GET /api/v1/settings/subscription-rules", h.requireAuth(http.HandlerFunc(h.getSubscriptionRules)))
 	h.mux.Handle("PUT /api/v1/settings/subscription-rules", h.requireAuth(http.HandlerFunc(h.setSubscriptionRules)))
+	h.mux.Handle("GET /api/v1/settings/alerts", h.requireAuth(http.HandlerFunc(h.getAlertSettings)))
+	h.mux.Handle("PUT /api/v1/settings/alerts", h.requireAuth(http.HandlerFunc(h.setAlertSettings)))
+	h.mux.Handle("POST /api/v1/settings/alerts/test", h.requireAuth(http.HandlerFunc(h.testAlertSettings)))
 	h.mux.Handle("GET /api/v1/nodes", h.requireAuth(http.HandlerFunc(h.listNodes)))
 	h.mux.Handle("POST /api/v1/nodes", h.requireAuth(http.HandlerFunc(h.createNode)))
 	h.mux.Handle("GET /api/v1/nodes/{id}", h.requireAuth(http.HandlerFunc(h.getNode)))
@@ -155,6 +166,17 @@ func (h *Handler) routes() {
 	// handler. This keeps public subscriptions reachable on deployed systems
 	// where wildcard ServeMux routes may otherwise fall through to the SPA.
 	h.mux.HandleFunc("GET /sub/", h.renderSubscription)
+	// Agent 上报使用 Bearer Token 鉴权，不依赖 Cookie / CSRF。
+	h.mux.HandleFunc("POST /api/v1/agent/report", h.agentReport)
+	h.mux.Handle("GET /api/v1/fleet/overview", h.requireAuth(http.HandlerFunc(h.fleetOverview)))
+	h.mux.Handle("POST /api/v1/fleet/servers", h.requireAuth(http.HandlerFunc(h.createFleetServer)))
+	h.mux.Handle("PUT /api/v1/fleet/servers/{id}", h.requireAuth(http.HandlerFunc(h.updateFleetServer)))
+	h.mux.Handle("DELETE /api/v1/fleet/servers/{id}", h.requireAuth(http.HandlerFunc(h.deleteFleetServer)))
+	h.mux.Handle("POST /api/v1/fleet/servers/{id}/rotate-token", h.requireAuth(http.HandlerFunc(h.rotateFleetToken)))
+	h.mux.Handle("POST /api/v1/fleet/monitors", h.requireAuth(http.HandlerFunc(h.createFleetMonitor)))
+	h.mux.Handle("PUT /api/v1/fleet/monitors/{id}", h.requireAuth(http.HandlerFunc(h.updateFleetMonitor)))
+	h.mux.Handle("DELETE /api/v1/fleet/monitors/{id}", h.requireAuth(http.HandlerFunc(h.deleteFleetMonitor)))
+	h.mux.Handle("POST /api/v1/fleet/monitors/{id}/check", h.requireAuth(http.HandlerFunc(h.checkFleetMonitor)))
 
 	h.mux.Handle("GET /api/v1/system/status", h.requireAuth(http.HandlerFunc(h.systemStatus)))
 	h.mux.Handle("GET /api/v1/system/info", h.requireAuth(http.HandlerFunc(h.systemInfo)))
@@ -171,6 +193,18 @@ func validateAPIPathIDs(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		residentialNodePath := strings.HasPrefix(r.URL.Path, "/api/v1/residential-nodes/") &&
 			r.URL.Path != "/api/v1/residential-nodes/manual"
+		fleetPath := strings.HasPrefix(r.URL.Path, "/api/v1/fleet/servers/") ||
+			strings.HasPrefix(r.URL.Path, "/api/v1/fleet/monitors/")
+		if fleetPath {
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if len(parts) > 4 {
+				id, err := strconv.ParseInt(parts[4], 10, 64)
+				if err != nil || id < 1 {
+					writeError(w, http.StatusBadRequest, "invalid_id", "资源 ID 必须是正整数", nil)
+					return
+				}
+			}
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/v1/nodes/") ||
 			strings.HasPrefix(r.URL.Path, "/api/v1/outbounds/") ||
 			residentialNodePath {
@@ -279,11 +313,38 @@ func apiAllowedMethods(path string) ([]string, bool) {
 		"/api/v1/system/restart":                  {http.MethodPost},
 		"/api/v1/events":                          {http.MethodGet},
 		"/api/v1/residential-nodes/manual":        {http.MethodPost},
+		"/api/v1/agent/report":                    {http.MethodPost},
+		"/api/v1/fleet/overview":                  {http.MethodGet},
+		"/api/v1/fleet/servers":                   {http.MethodPost},
+		"/api/v1/fleet/monitors":                  {http.MethodPost},
 	}
 	if methods, ok := static[path]; ok {
 		return methods, true
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "fleet" {
+		if parts[3] == "servers" {
+			switch len(parts) {
+			case 5:
+				return []string{http.MethodPut, http.MethodDelete}, true
+			case 6:
+				if parts[5] == "rotate-token" {
+					return []string{http.MethodPost}, true
+				}
+			}
+		}
+		if parts[3] == "monitors" {
+			switch len(parts) {
+			case 5:
+				return []string{http.MethodPut, http.MethodDelete}, true
+			case 6:
+				if parts[5] == "check" {
+					return []string{http.MethodPost}, true
+				}
+			}
+		}
+		return nil, false
+	}
 	if len(parts) == 4 && parts[0] == "api" && parts[1] == "v1" &&
 		parts[2] == "residential-nodes" {
 		return []string{http.MethodDelete}, true
@@ -1371,7 +1432,9 @@ func (h *Handler) subscriptionInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
-		"token": token, "base64Path": "/sub/" + token + "?format=base64",
+		"token":            token,
+		"autoPath":         "/sub/" + token,
+		"base64Path":       "/sub/" + token + "?format=base64",
 		"v2rayNPath":       "/sub/" + token + "?format=v2rayn",
 		"shadowrocketPath": "/sub/" + token + "?format=shadowrocket",
 		"clashPath":        "/sub/" + token + "?format=clash",
@@ -1404,8 +1467,18 @@ func (h *Handler) renderSubscription(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "订阅不存在", nil)
 		return
 	}
-	format := r.URL.Query().Get("format")
+	rawFormat := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	profile := r.URL.Query().Get("profile")
+	format := rawFormat
+	if rawFormat == "" || rawFormat == subscription.FormatAuto {
+		w.Header().Add("Vary", "User-Agent")
+		w.Header().Add("Vary", "Accept")
+		format, _ = subscription.DetectClientFormat(r.UserAgent(), r.Header.Get("Accept"))
+	}
+	if format == subscription.FormatHTML {
+		h.renderSubscriptionHTML(w, r, token)
+		return
+	}
 	body, contentType, err := h.deps.Subscriptions.RenderWithProfile(r.Context(), token, format, profile)
 	if err != nil {
 		if database.IsNotFound(err) {
@@ -1431,7 +1504,76 @@ func (h *Handler) renderSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Profile-Update-Interval", "24")
+	title := "J-UI"
+	if storedName, nameErr := h.deps.Store.Setting(r.Context(), "server_name"); nameErr == nil && strings.TrimSpace(storedName) != "" {
+		title = strings.TrimSpace(storedName)
+	}
+	w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte(title)))
+	if h.deps.Monitor != nil {
+		if snapshot, snapshotErr := h.deps.Monitor.Snapshot(r.Context()); snapshotErr == nil {
+			w.Header().Set("Subscription-Userinfo", subscriptionUserinfo(snapshot.Network, time.Now()))
+		}
+	}
 	_, _ = w.Write(body)
+}
+
+func (h *Handler) getAlertSettings(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Notify == nil {
+		writeError(w, http.StatusServiceUnavailable, "alerts_unavailable", "告警服务未启用", nil)
+		return
+	}
+	view, err := h.deps.Notify.Settings(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (h *Handler) setAlertSettings(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Notify == nil {
+		writeError(w, http.StatusServiceUnavailable, "alerts_unavailable", "告警服务未启用", nil)
+		return
+	}
+	var input model.AlertSettingsInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	view, err := h.deps.Notify.UpdateSettings(r.Context(), input)
+	if err != nil {
+		if errors.Is(err, notify.ErrValidation) {
+			writeError(w, http.StatusBadRequest, "validation_failed", strings.TrimPrefix(err.Error(), notify.ErrValidation.Error()+": "), nil)
+			return
+		}
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (h *Handler) testAlertSettings(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Notify == nil {
+		writeError(w, http.StatusServiceUnavailable, "alerts_unavailable", "告警服务未启用", nil)
+		return
+	}
+	var body struct {
+		Channel string `json:"channel"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &body) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	results, err := h.deps.Notify.Test(ctx, body.Channel)
+	if err != nil {
+		if errors.Is(err, notify.ErrValidation) {
+			writeError(w, http.StatusBadRequest, "validation_failed", strings.TrimPrefix(err.Error(), notify.ErrValidation.Error()+": "), nil)
+			return
+		}
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
 func (h *Handler) systemStatus(w http.ResponseWriter, r *http.Request) {
@@ -1587,6 +1729,7 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	authenticated := r.Context().Value(sessionContextKey{}).(authenticatedSession)
+	fleetTick := 0
 	for {
 		if _, err := h.deps.Auth.Authenticate(r.Context(), authenticated.Token); err != nil {
 			return
@@ -1597,6 +1740,15 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", payload)
 			flusher.Flush()
 		}
+		// 每 2 个 tick（4 秒）推送一次精简版总控数据，前端无需额外 EventSource 或轮询。
+		if fleetTick%2 == 0 && h.deps.Fleet != nil {
+			if overview, fleetErr := h.deps.Fleet.Overview(r.Context()); fleetErr == nil {
+				payload, _ := json.Marshal(overview)
+				_, _ = fmt.Fprintf(w, "event: fleet\ndata: %s\n\n", payload)
+				flusher.Flush()
+			}
+		}
+		fleetTick++
 		select {
 		case <-r.Context().Done():
 			return
@@ -1688,6 +1840,303 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func bearerToken(header string) string {
+	fields := strings.Fields(strings.TrimSpace(header))
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+		return ""
+	}
+	return fields[1]
+}
+
+// allowAgentReport 按来源 IP + Token 限流：每 5 秒最多 2 次。
+func (h *Handler) allowAgentReport(key string) bool {
+	now := time.Now()
+	h.fleetLimit.Lock()
+	defer h.fleetLimit.Unlock()
+	if h.fleetAttempts == nil {
+		h.fleetAttempts = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-5 * time.Second)
+	recent := make([]time.Time, 0, 4)
+	for _, at := range h.fleetAttempts[key] {
+		if at.After(cutoff) {
+			recent = append(recent, at)
+		}
+	}
+	if len(recent) >= 2 {
+		h.fleetAttempts[key] = recent
+		return false
+	}
+	h.fleetAttempts[key] = append(recent, now)
+	// ponytail: 单机总控规模很小，超过阈值直接清空兜底，避免异常源无限占用内存。
+	if len(h.fleetAttempts) > 4096 {
+		h.fleetAttempts = map[string][]time.Time{key: h.fleetAttempts[key]}
+	}
+	return true
+}
+
+func (h *Handler) agentReport(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Fleet == nil {
+		writeError(w, http.StatusConflict, "operation_unavailable", "当前运行模式不支持 Agent 上报", nil)
+		return
+	}
+	token := bearerToken(r.Header.Get("Authorization"))
+	if token == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent Token 无效", nil)
+		return
+	}
+	if !h.allowAgentReport(sourceIP(r) + "|" + secure.HashToken(token)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "上报过于频繁，请稍后重试", nil)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	var report model.AgentReport
+	if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过 32 KB", nil)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "请求内容无效", nil)
+		return
+	}
+	nextInterval, watchUnits, err := h.deps.Fleet.HandleReport(r.Context(), token, report)
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"nextIntervalSec": nextInterval,
+		"watchUnits":      watchUnits,
+	})
+}
+
+func writeFleetError(w http.ResponseWriter, err error) {
+	if errors.Is(err, fleet.ErrValidation) {
+		message := strings.TrimPrefix(err.Error(), fleet.ErrValidation.Error()+": ")
+		writeError(w, http.StatusBadRequest, "validation_failed", message, nil)
+		return
+	}
+	if errors.Is(err, fleet.ErrUnauthorized) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent Token 无效", nil)
+		return
+	}
+	writeServiceError(w, err)
+}
+
+func (h *Handler) requireFleet(w http.ResponseWriter) bool {
+	if h.deps.Fleet == nil {
+		writeError(w, http.StatusConflict, "operation_unavailable", "当前运行模式不支持多机总控", nil)
+		return false
+	}
+	return true
+}
+
+func (h *Handler) hubURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); forwarded == "http" || forwarded == "https" {
+		scheme = forwarded
+	}
+	return scheme + "://" + r.Host
+}
+
+type fleetServerInput struct {
+	Name                string  `json:"name"`
+	Role                string  `json:"role"`
+	CountryCode         string  `json:"countryCode"`
+	Host                string  `json:"host"`
+	BillingMode         string  `json:"billingMode"`
+	ResetDay            int     `json:"resetDay"`
+	QuotaBytes          uint64  `json:"quotaBytes"`
+	ExpiresAt           string  `json:"expiresAt"`
+	Notes               string  `json:"notes"`
+	CalibratedUsedBytes *uint64 `json:"calibratedUsedBytes,omitempty"`
+}
+
+func (input fleetServerInput) toServerInput() fleet.ServerInput {
+	return fleet.ServerInput{
+		Name:                input.Name,
+		Role:                input.Role,
+		CountryCode:         input.CountryCode,
+		Host:                input.Host,
+		BillingMode:         input.BillingMode,
+		ResetDay:            input.ResetDay,
+		QuotaBytes:          input.QuotaBytes,
+		ExpiresAt:           input.ExpiresAt,
+		Notes:               input.Notes,
+		CalibratedUsedBytes: input.CalibratedUsedBytes,
+	}
+}
+
+func (h *Handler) fleetOverview(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	overview, err := h.deps.Fleet.Overview(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
+}
+
+func (h *Handler) createFleetServer(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	var input fleetServerInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	server, token, err := h.deps.Fleet.CreateServer(r.Context(), input.toServerInput())
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"server":         server,
+		"agentToken":     token,
+		"installCommand": fleet.InstallCommand(h.hubURL(r), token),
+	})
+}
+
+func (h *Handler) updateFleetServer(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	var input fleetServerInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	server, err := h.deps.Fleet.UpdateServer(r.Context(), pathID(r, "id"), input.toServerInput())
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"server": server})
+}
+
+func (h *Handler) deleteFleetServer(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	if err := h.deps.Fleet.DeleteServer(r.Context(), pathID(r, "id")); err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) rotateFleetToken(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	token, err := h.deps.Fleet.RotateToken(r.Context(), pathID(r, "id"))
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agentToken":     token,
+		"installCommand": fleet.InstallCommand(h.hubURL(r), token),
+	})
+}
+
+type fleetMonitorInput struct {
+	ServerID       int64  `json:"serverId"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"`
+	Target         string `json:"target"`
+	ExpectedStatus int    `json:"expectedStatus"`
+	IntervalSec    int    `json:"intervalSec"`
+	TimeoutSec     int    `json:"timeoutSec"`
+	Enabled        bool   `json:"enabled"`
+}
+
+func (input fleetMonitorInput) toMonitorInput() fleet.MonitorInput {
+	return fleet.MonitorInput{
+		ServerID:       input.ServerID,
+		Name:           input.Name,
+		Kind:           input.Kind,
+		Target:         input.Target,
+		ExpectedStatus: input.ExpectedStatus,
+		IntervalSec:    input.IntervalSec,
+		TimeoutSec:     input.TimeoutSec,
+		Enabled:        input.Enabled,
+	}
+}
+
+func (h *Handler) createFleetMonitor(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	var input fleetMonitorInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	created, err := h.deps.Fleet.CreateMonitor(r.Context(), input.toMonitorInput())
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) updateFleetMonitor(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	var input fleetMonitorInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	updated, err := h.deps.Fleet.UpdateMonitor(r.Context(), pathID(r, "id"), input.toMonitorInput())
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) deleteFleetMonitor(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	if err := h.deps.Fleet.DeleteMonitor(r.Context(), pathID(r, "id")); err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) checkFleetMonitor(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	view, err := h.deps.Fleet.CheckMonitor(r.Context(), pathID(r, "id"))
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func subscriptionUserinfo(network monitor.Network, now time.Time) string {
+	parts := []string{
+		fmt.Sprintf("upload=%d", network.CycleTxBytes),
+		fmt.Sprintf("download=%d", network.CycleRxBytes),
+	}
+	if network.CycleQuotaBytes > 0 {
+		parts = append(parts, fmt.Sprintf("total=%d", network.CycleQuotaBytes))
+	}
+	parts = append(parts, fmt.Sprintf("expire=%d", fleet.NextResetTime(now, network.ResetDay).Unix()))
+	return strings.Join(parts, "; ")
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

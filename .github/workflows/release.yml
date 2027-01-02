@@ -87,6 +87,10 @@ jobs:
               -trimpath \
               -ldflags="-s -w -X github.com/Suparluxi/j-ui/internal/api.Version=${version}" \
               -o j-ui ./cmd/j-ui
+            CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.Version=${version}" \
+              -o j-ui-agent ./cmd/j-ui-agent
             package="j-ui_${version}_linux_${architecture}"
             mkdir -p "$package/deploy" "$package/scripts"
             cp j-ui "$package/"
@@ -102,15 +106,18 @@ jobs:
               deploy/j-ui-update.service \
               deploy/j-ui.env \
               deploy/j-ui.service \
+              deploy/j-ui-agent.service \
               "$package/deploy/"
             cp \
               scripts/argo.sh \
               scripts/install.sh \
+              scripts/install-agent.sh \
               scripts/manage.sh \
               scripts/ssl.sh \
               scripts/uninstall.sh \
               scripts/update.sh \
               "$package/scripts/"
+            chmod 0755 "$package/scripts/"*.sh
             cp LICENSE NOTICE LEGAL_NOTICE.md THIRD_PARTY_NOTICES.md README.md README.en.md "$package/"
             cp /tmp/LICENSE.sing-box "$package/LICENSE.sing-box"
             tar -czf "release/${package}.tar.gz" -C "$package" .
@@ -121,7 +128,9 @@ jobs:
             test -r "$smoke_directory/deploy/j-ui.service"
             test -r "$smoke_directory/deploy/j-ui-sing-box.service"
             test -r "$smoke_directory/deploy/j-ui-residential@.service"
+            test -r "$smoke_directory/deploy/j-ui-agent.service"
             test -x "$smoke_directory/scripts/install.sh"
+            test -x "$smoke_directory/scripts/install-agent.sh"
             test -x "$smoke_directory/scripts/manage.sh"
             test -x "$smoke_directory/scripts/argo.sh"
             test ! -e "$smoke_directory/scripts/dev-local.sh"
@@ -134,13 +143,30 @@ jobs:
             test -r "$smoke_directory/LICENSE.sing-box"
             rm -rf "$smoke_directory"
             rm -rf "$package"
+
+            agent_package="j-ui-agent_${version}_linux_${architecture}"
+            mkdir -p "$agent_package/deploy" "$agent_package/scripts"
+            cp j-ui-agent "$agent_package/"
+            cp deploy/j-ui-agent.service "$agent_package/deploy/"
+            cp scripts/install-agent.sh "$agent_package/scripts/"
+            chmod 0755 "$agent_package/scripts/install-agent.sh"
+            tar -czf "release/${agent_package}.tar.gz" -C "$agent_package" .
+            agent_smoke_directory="$(mktemp -d)"
+            tar -xzf "release/${agent_package}.tar.gz" -C "$agent_smoke_directory"
+            test -x "$agent_smoke_directory/j-ui-agent"
+            test -r "$agent_smoke_directory/deploy/j-ui-agent.service"
+            test -x "$agent_smoke_directory/scripts/install-agent.sh"
+            rm -rf "$agent_smoke_directory"
+            rm -rf "$agent_package"
           done
           curl -fsSL \
             "https://github.com/SagerNet/sing-box/archive/refs/tags/v1.14.6.tar.gz" \
             -o release/sing-box-1.14.6-source.tar.gz
           cp scripts/install.sh release/j-ui-install.sh
           chmod 0755 release/j-ui-install.sh
-          (cd release && sha256sum j-ui-install.sh *.tar.gz > checksums.txt)
+          cp scripts/install-agent.sh release/j-ui-agent-install.sh
+          chmod 0755 release/j-ui-agent-install.sh
+          (cd release && sha256sum j-ui-install.sh j-ui-agent-install.sh *.tar.gz > checksums.txt)
       - name: Smoke-test arm64 release package
         shell: bash
         run: |

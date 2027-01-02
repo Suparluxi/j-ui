@@ -2,15 +2,21 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Suparluxi/j-ui/internal/database"
 	"github.com/Suparluxi/j-ui/internal/engine"
 	"github.com/Suparluxi/j-ui/internal/model"
+	"github.com/Suparluxi/j-ui/internal/notify"
 	"github.com/Suparluxi/j-ui/internal/secure"
 )
 
@@ -173,4 +179,93 @@ func TestRateDeltasAndCounterReset(t *testing.T) {
 	if cpu != 0 || upload != 0 || download != 0 {
 		t.Fatalf("counter reset underflowed: %.2f, %d, %d", cpu, upload, download)
 	}
+}
+
+func TestSampleTrafficTriggersQuotaAlerts(t *testing.T) {
+	sealer, err := secure.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := database.Open(filepath.Join(t.TempDir(), "j-ui.db"), sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var mu sync.Mutex
+	var events []map[string]any
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		mu.Lock()
+		events = append(events, doc)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hook.Close()
+
+	ctx := context.Background()
+	notifier := notify.NewService(store, "2.0.0")
+	t.Cleanup(notifier.Close)
+	if _, err := notifier.UpdateSettings(ctx, model.AlertSettingsInput{
+		Enabled: true, CooldownMinutes: 10, WebhookEnabled: true, WebhookURL: hook.URL,
+		Events: model.AlertEventSettings{TrafficQuota: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	notifier.Start()
+
+	svc := NewService(store, &engine.Mock{})
+	svc.SetNotifier(notifier)
+	svc.nowFunc = func() time.Time { return time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC) }
+	rx, tx := uint64(0), uint64(0)
+	svc.readNetFunc = func() (string, uint64, uint64, error) { return "eth0", rx, tx, nil }
+	if _, err := svc.UpdateTrafficSettings(ctx, model.TrafficSettings{
+		ResetDay: 1, BillingMode: model.TrafficBillingBidirectional, QuotaBytes: 1000,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	rx, tx = 450, 400 // 85%
+	if err := svc.SampleTraffic(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(events) != 1 || events[0]["event"] != notify.CategoryTrafficQuota || events[0]["level"] != string(notify.LevelWarning) {
+		mu.Unlock()
+		t.Fatalf("expected 1 warning traffic alert, got %#v", events)
+	}
+	mu.Unlock()
+
+	rx, tx = 500, 480 // 98%
+	if err := svc.SampleTraffic(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(events) != 2 || events[1]["level"] != string(notify.LevelCritical) {
+		mu.Unlock()
+		t.Fatalf("expected critical traffic alert, got %#v", events)
+	}
+	mu.Unlock()
 }

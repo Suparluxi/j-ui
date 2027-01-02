@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("CommonNodesModal", () => {
-  it("creates three named protocol payloads with automatic certificates", async () => {
+  it("creates two named protocol payloads with automatic certificates", async () => {
     let submitted: Record<string, unknown>[] = [];
     const root = document.createElement("div");
     document.body.append(root);
@@ -31,11 +31,10 @@ describe("CommonNodesModal", () => {
     await nextTick();
 
     expect(submitted.map(item => item.protocol)).toEqual([
-      "vless_reality", "hysteria2", "tuic"
+      "vless_reality", "hysteria2"
     ]);
     expect(submitted.map(item => item.name)).toEqual([
-      "云悠JP丨XTLS-Reality_8881", "云悠JP丨Hysteria2_8882",
-      "云悠JP丨TUIC_8883"
+      "云悠JP丨XTLS-Reality_8881", "云悠JP丨Hysteria2_8882"
     ]);
     expect(submitted[1]).toMatchObject({
       protocol: "hysteria2",
@@ -47,6 +46,7 @@ describe("CommonNodesModal", () => {
     });
     expect(root.querySelector<HTMLInputElement>(".dropdown-field input")?.value)
       .toBe("www.visa.com.sg");
+    expect(root.textContent).not.toContain("TUIC");
     expect(root.textContent).not.toContain("VLESS-Argo");
   });
 
@@ -59,20 +59,28 @@ describe("CommonNodesModal", () => {
         serverName: "云悠JP", publicHost: "198.51.100.10",
         certificateServerName: "node.example.com", certificateMode: "auto",
         certificatePath: "", certificateKeyPath: "",
-        existingProtocols: ["vless_reality", "hysteria2"],
-        nextPort: 8883,
+        existingProtocols: ["vless_reality"],
+        nextPort: 8882,
         error: "", submitting: false, theme: "light", language: "zh-CN",
         onSubmit: (payloads: Record<string, unknown>[]) => { submitted = payloads; }
       })
     });
     mountedApp.mount(root);
     expect(root.textContent).toContain("将创建 1 个节点");
-    expect(root.textContent?.match(/已存在，将跳过/g)).toHaveLength(2);
+    expect(root.textContent).toContain("1 / 2");
+    expect(root.textContent?.match(/已存在，将跳过/g)).toHaveLength(1);
+    expect(root.textContent).toContain("已有");
+    expect(root.querySelectorAll(".existing-badge")).toHaveLength(1);
+    const portInputs = root.querySelectorAll<HTMLInputElement>(".port-grid input");
+    expect(portInputs).toHaveLength(2);
+    expect(portInputs[0].disabled).toBe(true);
+    expect(portInputs[1].disabled).toBe(false);
+    expect(portInputs[1].value).toBe("8882");
 
     root.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true }));
     await nextTick();
 
     expect(submitted).toHaveLength(1);
-    expect(submitted[0]).toMatchObject({ protocol: "tuic", port: 8883 });
+    expect(submitted[0]).toMatchObject({ protocol: "hysteria2", port: 8882 });
   });
 });

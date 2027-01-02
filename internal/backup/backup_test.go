@@ -11,6 +11,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/application"
 	"github.com/Suparluxi/j-ui/internal/backup"
 	"github.com/Suparluxi/j-ui/internal/config"
+	"github.com/Suparluxi/j-ui/internal/fleet"
 	nodeservice "github.com/Suparluxi/j-ui/internal/node"
 	"github.com/Suparluxi/j-ui/internal/secure"
 	_ "modernc.org/sqlite"
@@ -393,5 +394,60 @@ func testConfig(root string) config.Config {
 		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
 		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
 		SessionTTL:    time.Hour, MockEngine: true,
+	}
+}
+
+func TestBackupRestorePreservesFleetTables(t *testing.T) {
+	root := t.TempDir()
+	source := testConfig(filepath.Join(root, "source"))
+	app, err := application.New(context.Background(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, _, err := app.Fleet.CreateServer(context.Background(), fleet.ServerInput{
+		Name: "edge-tokyo", Role: "Web Edge", CountryCode: "AU", Host: "203.0.113.10",
+		QuotaBytes: 3072 << 30, ExpiresAt: "2027-06-30",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Fleet.CreateMonitor(context.Background(), fleet.MonitorInput{
+		ServerID: server.ID, Name: "TG 机器人", Kind: "systemd", Target: "tg-bot.service",
+		IntervalSec: 60, TimeoutSec: 8, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Fleet.CreateMonitor(context.Background(), fleet.MonitorInput{
+		ServerID: 0, Name: "Miniflux", Kind: "systemd", Target: "miniflux.service",
+		IntervalSec: 60, TimeoutSec: 8, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(root, "backup.tar.gz")
+	if err := backup.Create(archive, source.DataDir, source.ConfigDir); err != nil {
+		t.Fatal(err)
+	}
+	restored := testConfig(filepath.Join(root, "restored"))
+	if err := backup.Restore(archive, restored.DataDir, restored.ConfigDir); err != nil {
+		t.Fatal(err)
+	}
+	restoredApp, err := application.New(context.Background(), restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredApp.Close()
+	servers, err := restoredApp.Store.ListRemoteServers(context.Background())
+	if err != nil || len(servers) != 1 || servers[0].Name != "edge-tokyo" {
+		t.Fatalf("restored servers = %#v err=%v", servers, err)
+	}
+	if servers[0].TokenHash != server.TokenHash {
+		t.Fatal("restored remote server token hash changed")
+	}
+	monitors, err := restoredApp.Store.ListServiceMonitors(context.Background())
+	if err != nil || len(monitors) != 2 {
+		t.Fatalf("restored monitors = %#v err=%v", monitors, err)
 	}
 }

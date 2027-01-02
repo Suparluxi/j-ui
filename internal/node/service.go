@@ -31,6 +31,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/exitcheck"
 	"github.com/Suparluxi/j-ui/internal/firewall"
 	"github.com/Suparluxi/j-ui/internal/model"
+	"github.com/Suparluxi/j-ui/internal/notify"
 	"github.com/Suparluxi/j-ui/internal/problem"
 	"github.com/Suparluxi/j-ui/internal/secure"
 )
@@ -94,7 +95,15 @@ type Service struct {
 	certificateDir   string
 	allowSelfSigned  bool
 	outboundChecker  OutboundChecker
+	notifier         *notify.Service
 	mu               sync.Mutex
+}
+
+// SetNotifier 注入可选的告警通知服务，用于住宅代理出口探活失败/恢复告警。
+func (s *Service) SetNotifier(notifier *notify.Service) {
+	s.mu.Lock()
+	s.notifier = notifier
+	s.mu.Unlock()
 }
 
 type OutboundChecker interface {
@@ -436,6 +445,9 @@ func (s *Service) DeleteOutbound(ctx context.Context, id int64) error {
 			}},
 		)
 	}
+	if s.notifier != nil {
+		s.notifier.ClearKey(fmt.Sprintf("outbound:%d", id))
+	}
 	return nil
 }
 
@@ -472,6 +484,29 @@ func (s *Service) CheckOutbound(ctx context.Context, id int64) (model.Outbound, 
 	sanitized, err := s.store.Outbound(context.WithoutCancel(ctx), id)
 	if err != nil {
 		return model.Outbound{}, err
+	}
+	if s.notifier != nil {
+		target := net.JoinHostPort(outbound.Server, strconv.Itoa(outbound.Port))
+		key := fmt.Sprintf("outbound:%d", outbound.ID)
+		if checkErr != nil {
+			s.notifier.Notify(notify.Alert{
+				Key:      key,
+				Category: notify.CategoryOutboundFailure,
+				Level:    notify.LevelCritical,
+				Title:    fmt.Sprintf("住宅出口探活失败：%s", outbound.Name),
+				Target:   target,
+				Message:  outboundCheckMessage(checkErr),
+			})
+		} else {
+			s.notifier.Notify(notify.Alert{
+				Key:      key,
+				Category: notify.CategoryOutboundFailure,
+				Level:    notify.LevelRecovery,
+				Title:    fmt.Sprintf("住宅出口已恢复：%s", outbound.Name),
+				Target:   target,
+				Message:  fmt.Sprintf("当前出口 IP：%s", result.IP),
+			})
+		}
 	}
 	if checkErr != nil {
 		return sanitized, problem.New(
