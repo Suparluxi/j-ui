@@ -681,3 +681,74 @@ func TestFleetAlertsForMonitorCertOfflineRecoveryAndTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestProviderFieldsLocalMetaAndHardwareReport(t *testing.T) {
+	service, _ := newTestService(t, true)
+	ctx := context.Background()
+	service.nowFunc = func() time.Time { return time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC) }
+
+	if _, _, err := service.CreateServer(ctx, ServerInput{
+		Name: "bad-url-box", Provider: "AWS", ProviderURL: "javascript:alert(1)",
+	}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected validation error for javascript URL, got %v", err)
+	}
+	if _, _, err := service.CreateServer(ctx, ServerInput{
+		Name: "bad-scheme-box", Provider: "AWS", ProviderURL: "ftp://example.com",
+	}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected validation error for ftp URL, got %v", err)
+	}
+
+	server, token, err := service.CreateServer(ctx, ServerInput{
+		Name: "edge-sydney", Role: "Edge", CountryCode: "AU", Host: "198.51.100.20",
+		Provider: "AWS Lightsail", ProviderURL: "https://lightsail.aws.amazon.com/ls/webapp/home/instances",
+		ResetDay: 1, QuotaBytes: 3 << 40, ExpiresAt: "2027-06-30",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.Provider != "AWS Lightsail" || server.ProviderURL != "https://lightsail.aws.amazon.com/ls/webapp/home/instances" {
+		t.Fatalf("created server provider fields = (%q, %q)", server.Provider, server.ProviderURL)
+	}
+
+	if _, _, err := service.HandleReport(ctx, token, model.AgentReport{
+		Hostname: "edge-sydney-01", OS: "Ubuntu 24.04 LTS", Arch: "amd64", Kernel: "6.8.0-1024-aws",
+		CPUModel: "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz", CPUCores: 2,
+		Virtualization: "aws-ec2", IPv4: "198.51.100.20", IPv6: "2001:db8::1",
+		AgentVersion: "2.1.0", UptimeSeconds: 7200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.UpdateLocalMeta(ctx, LocalMetaInput{
+		Provider: "ExampleCloud", ProviderURL: "javascript:void(0)",
+	}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected validation error for local javascript URL, got %v", err)
+	}
+	local, err := service.UpdateLocalMeta(ctx, LocalMetaInput{
+		Provider: "ExampleCloud", ProviderURL: "https://cloud.example.com/client",
+		ExpiresAt: "2027-02-01", Notes: "Primary Hub",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.Provider != "ExampleCloud" || local.ProviderURL != "https://cloud.example.com/client" ||
+		local.ExpiresAt != "2027-02-01" || local.DaysUntilExpiry == nil || *local.DaysUntilExpiry != 30 {
+		t.Fatalf("updated local summary = %#v", local)
+	}
+
+	overview, err := service.Overview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overview.Local.Provider != "ExampleCloud" || overview.Local.ProviderURL != "https://cloud.example.com/client" {
+		t.Fatalf("overview local meta = %#v", overview.Local)
+	}
+	if len(overview.Servers) != 1 || overview.Servers[0].Runtime == nil {
+		t.Fatalf("overview servers = %#v", overview.Servers)
+	}
+	rt := overview.Servers[0].Runtime
+	if rt.CPUModel != "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz" || rt.CPUCores != 2 ||
+		rt.Virtualization != "aws-ec2" || rt.IPv4 != "198.51.100.20" || rt.IPv6 != "2001:db8::1" {
+		t.Fatalf("runtime hardware fields = %#v", rt)
+	}
+}

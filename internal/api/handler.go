@@ -1,6 +1,7 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -32,7 +33,7 @@ import (
 	"github.com/Suparluxi/j-ui/internal/subscription"
 )
 
-var Version = "2.0.1"
+var Version = "2.1.0"
 
 const countryLookupBaseURL = "https://ip.net.coffee/api/ip/lookup/"
 
@@ -91,7 +92,7 @@ func NewHandler(frontend fs.FS, dependencies ...Dependencies) http.Handler {
 		mux:      http.NewServeMux(),
 	}
 	handler.routes()
-	return securityHeaders(validateAPIPathIDs(jsonMethodErrors(handler.mux)))
+	return securityHeaders(gzipMiddleware(validateAPIPathIDs(jsonMethodErrors(handler.mux))))
 }
 
 func (h *Handler) routes() {
@@ -104,6 +105,7 @@ func (h *Handler) routes() {
 		return
 	}
 
+	h.mux.HandleFunc("GET /api/v1/bootstrap", h.bootstrap)
 	h.mux.HandleFunc("POST /api/v1/auth/login", h.login)
 	h.mux.Handle("GET /api/v1/auth/session", h.requireAuth(http.HandlerFunc(h.session)))
 	h.mux.Handle("POST /api/v1/auth/logout", h.requireAuth(http.HandlerFunc(h.logout)))
@@ -169,6 +171,8 @@ func (h *Handler) routes() {
 	// Agent 上报使用 Bearer Token 鉴权，不依赖 Cookie / CSRF。
 	h.mux.HandleFunc("POST /api/v1/agent/report", h.agentReport)
 	h.mux.Handle("GET /api/v1/fleet/overview", h.requireAuth(http.HandlerFunc(h.fleetOverview)))
+	h.mux.Handle("GET /api/v1/fleet/local", h.requireAuth(http.HandlerFunc(h.getFleetLocal)))
+	h.mux.Handle("PUT /api/v1/fleet/local", h.requireAuth(http.HandlerFunc(h.updateFleetLocal)))
 	h.mux.Handle("POST /api/v1/fleet/servers", h.requireAuth(http.HandlerFunc(h.createFleetServer)))
 	h.mux.Handle("PUT /api/v1/fleet/servers/{id}", h.requireAuth(http.HandlerFunc(h.updateFleetServer)))
 	h.mux.Handle("DELETE /api/v1/fleet/servers/{id}", h.requireAuth(http.HandlerFunc(h.deleteFleetServer)))
@@ -289,6 +293,7 @@ func apiAllowedMethods(path string) ([]string, bool) {
 	}
 	static := map[string][]string{
 		"/api/v1/health":                          {http.MethodGet},
+		"/api/v1/bootstrap":                       {http.MethodGet},
 		"/api/v1/auth/login":                      {http.MethodPost},
 		"/api/v1/auth/session":                    {http.MethodGet},
 		"/api/v1/auth/logout":                     {http.MethodPost},
@@ -315,6 +320,7 @@ func apiAllowedMethods(path string) ([]string, bool) {
 		"/api/v1/residential-nodes/manual":        {http.MethodPost},
 		"/api/v1/agent/report":                    {http.MethodPost},
 		"/api/v1/fleet/overview":                  {http.MethodGet},
+		"/api/v1/fleet/local":                     {http.MethodGet, http.MethodPut},
 		"/api/v1/fleet/servers":                   {http.MethodPost},
 		"/api/v1/fleet/monitors":                  {http.MethodPost},
 	}
@@ -393,6 +399,121 @@ func apiAllowedMethods(path string) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+type bootstrapSession struct {
+	Username           string `json:"username"`
+	CSRFToken          string `json:"csrfToken"`
+	AdminPath          string `json:"adminPath"`
+	SetupRequired      bool   `json:"setupRequired"`
+	DefaultCredentials bool   `json:"defaultCredentials"`
+}
+
+type bootstrapDashboard struct {
+	Nodes                 []model.Node              `json:"nodes"`
+	Outbounds             []model.Outbound          `json:"outbounds"`
+	Status                *monitor.Snapshot         `json:"status,omitempty"`
+	Subscription          map[string]string         `json:"subscription,omitempty"`
+	SystemInfo            monitor.Info              `json:"systemInfo"`
+	ServerName            string                    `json:"serverName"`
+	PublicHost            string                    `json:"publicHost"`
+	NodePortSettings      *nodeservice.PortSettings `json:"nodePortSettings,omitempty"`
+	ProtocolPrerequisites *protocolPrerequisites    `json:"protocolPrerequisites,omitempty"`
+	TrafficSettings       *model.TrafficSettings    `json:"trafficSettings,omitempty"`
+	OutboundStrategy      string                    `json:"outboundStrategy"`
+	SubscriptionRules     *model.SubscriptionRules  `json:"subscriptionRules,omitempty"`
+	FleetOverview         *model.FleetOverview      `json:"fleetOverview,omitempty"`
+	Landing               *nodeservice.LandingView  `json:"landing,omitempty"`
+}
+
+type bootstrapResponse struct {
+	Language      string              `json:"language"`
+	Authenticated bool                `json:"authenticated"`
+	Session       *bootstrapSession   `json:"session,omitempty"`
+	Dashboard     *bootstrapDashboard `json:"dashboard,omitempty"`
+}
+
+// bootstrap aggregates initial UI state into a single round-trip so high-latency
+// links render the login screen or full dashboard without serial waterfall calls.
+func (h *Handler) bootstrap(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	w.Header().Set("Cache-Control", "no-store")
+	response := bootstrapResponse{
+		Language: h.uiLanguage(ctx),
+	}
+	cookie, err := r.Cookie("jui_session")
+	if err != nil || h.deps.Auth == nil {
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
+	session, err := h.deps.Auth.Authenticate(ctx, cookie.Value)
+	if err != nil {
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
+	adminPath, _ := h.deps.Store.Setting(ctx, "admin_path")
+	publicHost, _ := h.deps.Store.Setting(ctx, "public_host")
+	username, _ := h.deps.Store.AdministratorUsername(ctx)
+	response.Authenticated = true
+	response.Session = &bootstrapSession{
+		Username:           username,
+		CSRFToken:          session.CSRFToken,
+		AdminPath:          adminPath,
+		SetupRequired:      publicHost == "",
+		DefaultCredentials: h.defaultCredentials(ctx),
+	}
+	if response.Session.SetupRequired {
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
+
+	dashboard := &bootstrapDashboard{
+		Nodes:      []model.Node{},
+		Outbounds:  []model.Outbound{},
+		SystemInfo: h.systemInfoPayload(ctx),
+		ServerName: h.serverName(ctx),
+		PublicHost: publicHost,
+	}
+	if h.deps.Nodes != nil {
+		if nodes, listErr := h.deps.Nodes.List(ctx); listErr == nil && nodes != nil {
+			dashboard.Nodes = nodes
+		}
+		if outbounds, listErr := h.deps.Nodes.ListOutbounds(ctx); listErr == nil && outbounds != nil {
+			dashboard.Outbounds = outbounds
+		}
+		if ports, portErr := h.deps.Nodes.PortSettings(ctx); portErr == nil {
+			dashboard.NodePortSettings = &ports
+		}
+		dashboard.OutboundStrategy = h.deps.Nodes.OutboundStrategy(ctx)
+		if landing, landingErr := h.deps.Nodes.Landing(ctx); landingErr == nil {
+			dashboard.Landing = &landing
+		}
+	}
+	if h.deps.Monitor != nil {
+		if status, statusErr := h.deps.Monitor.Snapshot(ctx); statusErr == nil {
+			dashboard.Status = &status
+		}
+		if traffic, trafficErr := h.deps.Monitor.TrafficSettings(ctx); trafficErr == nil {
+			dashboard.TrafficSettings = &traffic
+		}
+	}
+	if h.deps.Subscriptions != nil {
+		if sub, subErr := h.subscriptionPayload(ctx); subErr == nil {
+			dashboard.Subscription = sub
+		}
+		rules := h.deps.Subscriptions.SubscriptionRules(ctx)
+		dashboard.SubscriptionRules = &rules
+	}
+	if prereqs, prereqErr := h.protocolPrerequisites(ctx); prereqErr == nil {
+		dashboard.ProtocolPrerequisites = &prereqs
+	}
+	if h.deps.Fleet != nil {
+		if overview, fleetErr := h.deps.Fleet.Overview(ctx); fleetErr == nil {
+			dashboard.FleetOverview = &overview
+		}
+	}
+	response.Dashboard = dashboard
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -639,12 +760,16 @@ func normalizeServerName(value string) (string, error) {
 	return name, nil
 }
 
-func (h *Handler) getLanguage(w http.ResponseWriter, r *http.Request) {
-	language, err := h.deps.Store.Setting(r.Context(), "ui_language")
+func (h *Handler) uiLanguage(ctx context.Context) string {
+	language, err := h.deps.Store.Setting(ctx, "ui_language")
 	if err != nil || (language != "zh-CN" && language != "en") {
-		language = "zh-CN"
+		return "zh-CN"
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"language": language})
+	return language
+}
+
+func (h *Handler) getLanguage(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"language": h.uiLanguage(r.Context())})
 }
 
 func (h *Handler) setLanguage(w http.ResponseWriter, r *http.Request) {
@@ -1425,13 +1550,12 @@ func (h *Handler) deleteClient(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) subscriptionInfo(w http.ResponseWriter, r *http.Request) {
-	token, err := h.deps.Subscriptions.CurrentToken(r.Context())
+func (h *Handler) subscriptionPayload(ctx context.Context) (map[string]string, error) {
+	token, err := h.deps.Subscriptions.CurrentToken(ctx)
 	if err != nil {
-		writeInternal(w, err)
-		return
+		return nil, err
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
+	return map[string]string{
 		"token":            token,
 		"autoPath":         "/sub/" + token,
 		"base64Path":       "/sub/" + token + "?format=base64",
@@ -1440,7 +1564,16 @@ func (h *Handler) subscriptionInfo(w http.ResponseWriter, r *http.Request) {
 		"clashPath":        "/sub/" + token + "?format=clash",
 		"clashGlobalPath":  "/sub/" + token + "?format=clash&profile=global",
 		"singBoxPath":      "/sub/" + token + "?format=singbox",
-	})
+	}, nil
+}
+
+func (h *Handler) subscriptionInfo(w http.ResponseWriter, r *http.Request) {
+	payload, err := h.subscriptionPayload(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (h *Handler) resetSubscription(w http.ResponseWriter, r *http.Request) {
@@ -1657,13 +1790,17 @@ func (h *Handler) setSubscriptionRules(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (h *Handler) systemInfo(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) systemInfoPayload(ctx context.Context) monitor.Info {
 	info := monitor.SystemInfo()
-	if code := h.countryCode(r.Context()); code != "" {
+	if code := h.countryCode(ctx); code != "" {
 		info.CountryCode = code
 	}
 	info.MockMode = h.deps.MockMode
-	writeJSON(w, http.StatusOK, info)
+	return info
+}
+
+func (h *Handler) systemInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.systemInfoPayload(r.Context()))
 }
 
 func (h *Handler) systemLogs(w http.ResponseWriter, r *http.Request) {
@@ -1801,10 +1938,13 @@ func (h *Handler) frontendFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The entry document must not be cached across an upgrade. Its hashed asset
-	// references change with each release, while the API and static assets can
-	// remain independently cacheable.
-	if strings.TrimPrefix(r.URL.Path, prefix+"/") == "index.html" || strings.HasSuffix(r.URL.Path, "/") {
+	// references change with each release, so Vite /assets/* bundles can be
+	// cached immutably while index.html stays uncached.
+	relPath := strings.TrimPrefix(r.URL.Path, prefix+"/")
+	if relPath == "index.html" || strings.HasSuffix(r.URL.Path, "/") {
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	} else if strings.HasPrefix(relPath, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	http.StripPrefix(prefix, http.FileServerFS(h.frontend)).ServeHTTP(w, r)
 }
@@ -1840,6 +1980,162 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		next.ServeHTTP(w, r)
 	})
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		writer, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return writer
+	},
+}
+
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/events" || r.URL.Path == "/api/v1/system/backup" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodHead || r.Header.Get("Upgrade") != "" || r.Header.Get("Range") != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		appendVary(w.Header(), "Accept-Encoding")
+		if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gzw := &gzipResponseWriter{ResponseWriter: w}
+		defer gzw.Close()
+		next.ServeHTTP(gzw, r)
+	})
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gw          *gzip.Writer
+	wroteHeader bool
+	bypass      bool
+}
+
+func (w *gzipResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if status < 200 || status == http.StatusNoContent || status == http.StatusNotModified ||
+		w.Header().Get("Content-Encoding") != "" ||
+		!compressibleContentType(w.Header().Get("Content-Type")) {
+		w.bypass = true
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.Header().Del("Content-Length")
+	w.Header().Set("Content-Encoding", "gzip")
+	gw := gzipWriterPool.Get().(*gzip.Writer)
+	gw.Reset(w.ResponseWriter)
+	w.gw = gw
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *gzipResponseWriter) Write(data []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(data))
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.bypass || w.gw == nil {
+		return w.ResponseWriter.Write(data)
+	}
+	return w.gw.Write(data)
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if w.gw != nil {
+		_ = w.gw.Flush()
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *gzipResponseWriter) Close() {
+	if w.gw != nil {
+		_ = w.gw.Close()
+		w.gw.Reset(io.Discard)
+		gzipWriterPool.Put(w.gw)
+		w.gw = nil
+	}
+}
+
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		encoding := part
+		qValue := 1.0
+		if idx := strings.IndexByte(part, ';'); idx >= 0 {
+			encoding = strings.TrimSpace(part[:idx])
+			params := strings.TrimSpace(part[idx+1:])
+			for _, param := range strings.Split(params, ";") {
+				kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+				if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+					if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+						qValue = parsed
+					}
+				}
+			}
+		}
+		if strings.EqualFold(encoding, "gzip") {
+			return qValue > 0
+		}
+	}
+	return false
+}
+
+func compressibleContentType(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch {
+	case mediaType == "text/event-stream",
+		mediaType == "application/gzip",
+		mediaType == "application/x-gzip",
+		mediaType == "application/octet-stream",
+		strings.HasPrefix(mediaType, "font/"),
+		strings.HasPrefix(mediaType, "video/"),
+		strings.HasPrefix(mediaType, "audio/"):
+		return false
+	case mediaType == "image/svg+xml":
+		return true
+	case strings.HasPrefix(mediaType, "image/"):
+		return false
+	default:
+		return strings.HasPrefix(mediaType, "text/") ||
+			mediaType == "application/json" ||
+			mediaType == "application/javascript" ||
+			mediaType == "application/xml" ||
+			strings.HasSuffix(mediaType, "+json") ||
+			strings.HasSuffix(mediaType, "+xml")
+	}
+}
+
+func appendVary(headers http.Header, value string) {
+	for _, existing := range headers.Values("Vary") {
+		for _, item := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(item), value) {
+				return
+			}
+		}
+	}
+	headers.Add("Vary", value)
 }
 
 func bearerToken(header string) string {
@@ -1951,6 +2247,8 @@ type fleetServerInput struct {
 	Role                string  `json:"role"`
 	CountryCode         string  `json:"countryCode"`
 	Host                string  `json:"host"`
+	Provider            string  `json:"provider"`
+	ProviderURL         string  `json:"providerUrl"`
 	BillingMode         string  `json:"billingMode"`
 	ResetDay            int     `json:"resetDay"`
 	QuotaBytes          uint64  `json:"quotaBytes"`
@@ -1965,6 +2263,8 @@ func (input fleetServerInput) toServerInput() fleet.ServerInput {
 		Role:                input.Role,
 		CountryCode:         input.CountryCode,
 		Host:                input.Host,
+		Provider:            input.Provider,
+		ProviderURL:         input.ProviderURL,
 		BillingMode:         input.BillingMode,
 		ResetDay:            input.ResetDay,
 		QuotaBytes:          input.QuotaBytes,
@@ -1972,6 +2272,41 @@ func (input fleetServerInput) toServerInput() fleet.ServerInput {
 		Notes:               input.Notes,
 		CalibratedUsedBytes: input.CalibratedUsedBytes,
 	}
+}
+
+type fleetLocalMetaInput struct {
+	Provider    string `json:"provider"`
+	ProviderURL string `json:"providerUrl"`
+	ExpiresAt   string `json:"expiresAt"`
+	Notes       string `json:"notes"`
+}
+
+func (h *Handler) getFleetLocal(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"local": h.deps.Fleet.LocalSummary(r.Context())})
+}
+
+func (h *Handler) updateFleetLocal(w http.ResponseWriter, r *http.Request) {
+	if !h.requireFleet(w) {
+		return
+	}
+	var input fleetLocalMetaInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	local, err := h.deps.Fleet.UpdateLocalMeta(r.Context(), fleet.LocalMetaInput{
+		Provider:    input.Provider,
+		ProviderURL: input.ProviderURL,
+		ExpiresAt:   input.ExpiresAt,
+		Notes:       input.Notes,
+	})
+	if err != nil {
+		writeFleetError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"local": local})
 }
 
 func (h *Handler) fleetOverview(w http.ResponseWriter, r *http.Request) {

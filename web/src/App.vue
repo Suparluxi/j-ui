@@ -133,6 +133,29 @@ interface Status {
   events?: { id: number; level: string; code: string; message: string; createdAt: string }[];
 }
 
+interface BootstrapDashboard {
+  nodes: NodeRecord[];
+  outbounds: OutboundRecord[];
+  status?: Status;
+  subscription?: SubscriptionInfo;
+  systemInfo?: Record<string, string | number | boolean>;
+  serverName?: string;
+  publicHost?: string;
+  nodePortSettings?: NodePortSettings;
+  protocolPrerequisites?: ProtocolPrerequisites;
+  trafficSettings?: TrafficSettings;
+  outboundStrategy?: OutboundStrategy;
+  subscriptionRules?: SubscriptionRules;
+  fleetOverview?: FleetOverview;
+  landing?: { enabled: boolean };
+}
+interface BootstrapResponse {
+  language?: Language;
+  authenticated: boolean;
+  session?: Session;
+  dashboard?: BootstrapDashboard;
+}
+
 const BYTES_PER_GIB = 1024 * 1024 * 1024;
 
 const loading = ref(true);
@@ -150,8 +173,15 @@ const editingServerId = ref<number | null>(null);
 const serverSaving = ref(false);
 const serverFormError = ref("");
 const serverForm = reactive({
-  name: "", role: "", countryCode: "", host: "", billingMode: "bidirectional",
-  resetDay: 1, quotaGB: 0, expiresAt: "", notes: "", calibratedUsedGB: ""
+  name: "", role: "", countryCode: "", host: "", provider: "", providerUrl: "",
+  billingMode: "bidirectional", resetDay: 1, quotaGB: 0, expiresAt: "", notes: "", calibratedUsedGB: ""
+});
+const detailTarget = ref<"local" | number | null>(null);
+const showLocalMetaModal = ref(false);
+const localMetaSaving = ref(false);
+const localMetaError = ref("");
+const localMetaForm = reactive({
+  provider: "", providerUrl: "", expiresAt: "", notes: ""
 });
 const issuedCommands = reactive<Record<number, string>>({});
 const showInstallModal = ref(false);
@@ -253,7 +283,7 @@ const status = ref<Status | null>(null);
 const fleetOverview = ref<FleetOverview | null>(null);
 const fleetServers = computed<RemoteServerView[]>(() => fleetOverview.value?.servers ?? []);
 const fleetMonitors = computed<ServiceMonitorView[]>(() => fleetOverview.value?.monitors ?? []);
-const systemInfo = ref<Record<string, string | boolean>>({});
+const systemInfo = ref<Record<string, string | number | boolean>>({});
 const subscription = ref<SubscriptionInfo | null>(null);
 const copiedSubscriptionFormat = ref<SubscriptionFormat | null>(null);
 const showNodeForm = ref(false);
@@ -471,9 +501,10 @@ const fleetTotalUploadRate = computed(() => (Number(status.value?.network.upload
 const fleetTotalUsedBytes = computed(() => cycleUsedBytes.value + fleetServers.value.reduce((sum, server) => sum + (Number(server.cycleUsedBytes) || 0), 0));
 const fleetTotalQuotaBytes = computed(() => cycleQuotaBytes.value + fleetServers.value.reduce((sum, server) => sum + (Number(server.quotaBytes) || 0), 0));
 const fleetNearestExpiryDays = computed<number | null>(() => {
-  const days = fleetServers.value
-    .map(server => server.daysUntilExpiry)
-    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const days = [
+    fleetOverview.value?.local.daysUntilExpiry,
+    ...fleetServers.value.map(server => server.daysUntilExpiry)
+  ].filter((value): value is number => typeof value === "number" && Number.isFinite(value));
   return days.length ? Math.min(...days) : null;
 });
 const coreVersionLabel = computed(() => {
@@ -652,6 +683,10 @@ function handleKeydown(event: KeyboardEvent) {
     showCommonNodes.value = false;
     return;
   }
+  if (showLocalMetaModal.value) {
+    showLocalMetaModal.value = false;
+    return;
+  }
   if (showServerModal.value) {
     showServerModal.value = false;
     return;
@@ -662,6 +697,10 @@ function handleKeydown(event: KeyboardEvent) {
   }
   if (showInstallModal.value) {
     showInstallModal.value = false;
+    return;
+  }
+  if (detailTarget.value !== null) {
+    detailTarget.value = null;
     return;
   }
   if (activeModal.value) closeModal();
@@ -738,6 +777,280 @@ function fleetServerExpiry(server: RemoteServerView) {
       : tr(`剩 ${server.daysUntilExpiry} 天`, `${server.daysUntilExpiry}d left`);
   }
   return tr(`重置 ${server.resetDaysLeft} 天`, `Reset in ${server.resetDaysLeft}d`);
+}
+
+function localServerExpiry() {
+  const days = fleetOverview.value?.local.daysUntilExpiry;
+  if (days !== undefined && days !== null) {
+    return days < 0
+      ? tr(`已过期 ${Math.abs(days)} 天`, `Expired ${Math.abs(days)}d`)
+      : tr(`剩 ${days} 天`, `${days}d left`);
+  }
+  return tr("本机", "Local");
+}
+
+function safeExternalURL(raw?: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject malformed or non-HTTP(S) URLs.
+  }
+  return "";
+}
+
+function billingModeLabel(mode?: string) {
+  if (mode === "upload_only") return tr("仅出站上传", "Upload Only");
+  if (mode === "max") return tr("取入站/出站较大值", "Max of In / Out");
+  return tr("双向合计", "Bidirectional");
+}
+
+function countryLabel(code?: string) {
+  const upper = (code || "").trim().toUpperCase();
+  if (!upper) return "—";
+  const matched = countryOptions.value.find(item => item.value === upper);
+  return matched ? matched.label : upper;
+}
+
+interface ServerDetailView {
+  isLocal: boolean;
+  server?: RemoteServerView;
+  name: string;
+  role: string;
+  countryCode: string;
+  state: "online" | "offline" | "waiting";
+  stateLabel: string;
+  provider: string;
+  providerUrl: string;
+  safeProviderUrl: string;
+  host: string;
+  hostname: string;
+  ipv4: string;
+  ipv6: string;
+  expiresAt: string;
+  daysUntilExpiry?: number;
+  notes: string;
+  os: string;
+  kernel: string;
+  arch: string;
+  virtualization: string;
+  cpuModel: string;
+  cpuCores: number;
+  versionLabel: string;
+  cpuPercent: number;
+  load: number[];
+  memoryUsed: number;
+  memoryTotal: number;
+  memoryPercent: number;
+  diskUsed: number;
+  diskTotal: number;
+  diskPercent: number;
+  uptimeSeconds: number;
+  iface: string;
+  rxRate: number;
+  txRate: number;
+  cycleUsedBytes: number;
+  quotaBytes: number;
+  quotaPercent: number;
+  billingMode: string;
+  resetDay: number;
+  resetDaysLeft?: number;
+  cycleRx: number;
+  cycleTx: number;
+  totalRx: number;
+  totalTx: number;
+  lastSeenAt?: number;
+  systemdUnits: Array<{ name: string; state: string }>;
+  monitors: ServiceMonitorView[];
+}
+
+const detailView = computed<ServerDetailView | null>(() => {
+  if (detailTarget.value === null) return null;
+  if (detailTarget.value === "local") {
+    const local = fleetOverview.value?.local;
+    const provider = local?.provider || "";
+    const providerUrl = local?.providerUrl || "";
+    const online = status.value?.services.singBox === "active";
+    const info = systemInfo.value;
+    const localMonitors = fleetMonitors.value.filter(item => item.serverId === 0);
+    const units: Array<{ name: string; state: string }> = [];
+    if (status.value?.services.jui) units.push({ name: "j-ui.service", state: status.value.services.jui });
+    if (status.value?.services.singBox) units.push({ name: "j-ui-sing-box.service", state: status.value.services.singBox });
+    return {
+      isLocal: true,
+      name: serverName.value || local?.name || "J-UI",
+      role: tr("主控", "Hub"),
+      countryCode: countryCode.value || local?.countryCode || "",
+      state: online ? "online" : "offline",
+      stateLabel: online ? tr("在线", "Online") : tr("异常", "Degraded"),
+      provider,
+      providerUrl,
+      safeProviderUrl: safeExternalURL(providerUrl),
+      host: publicHost.value || local?.host || "",
+      hostname: local?.hostname || String(info.hostname || ""),
+      ipv4: local?.ipv4 || String(info.ipv4 || ""),
+      ipv6: local?.ipv6 || String(info.ipv6 || ""),
+      expiresAt: local?.expiresAt || "",
+      daysUntilExpiry: local?.daysUntilExpiry,
+      notes: local?.notes || "",
+      os: local?.os || String(info.os || ""),
+      kernel: local?.kernel || String(info.kernel || ""),
+      arch: local?.arch || String(info.arch || ""),
+      virtualization: local?.virtualization || String(info.virtualization || ""),
+      cpuModel: local?.cpuModel || String(info.cpuModel || ""),
+      cpuCores: local?.cpuCores || Number(info.cpuCores || 0),
+      versionLabel: coreVersionLabel.value,
+      cpuPercent: status.value?.cpuPercent ?? 0,
+      load: status.value?.load ?? [],
+      memoryUsed: status.value?.memory.usedBytes ?? 0,
+      memoryTotal: status.value?.memory.totalBytes ?? 0,
+      memoryPercent: status.value?.memory.percent ?? 0,
+      diskUsed: status.value?.disk.usedBytes ?? 0,
+      diskTotal: status.value?.disk.totalBytes ?? 0,
+      diskPercent: status.value?.disk.percent ?? 0,
+      uptimeSeconds: status.value?.uptimeSeconds ?? local?.uptimeSeconds ?? 0,
+      iface: status.value?.network.interface || "",
+      rxRate: status.value?.network.downloadBytesPerSecond ?? 0,
+      txRate: status.value?.network.uploadBytesPerSecond ?? 0,
+      cycleUsedBytes: cycleUsedBytes.value,
+      quotaBytes: cycleQuotaBytes.value,
+      quotaPercent: cycleQuotaBytes.value > 0 ? Math.min(100, trafficQuotaPercent.value) : 0,
+      billingMode: status.value?.network.billingMode || trafficForm.billingMode,
+      resetDay: status.value?.network.resetDay ?? trafficForm.resetDay ?? 1,
+      cycleRx: cycleRxBytes.value,
+      cycleTx: cycleTxBytes.value,
+      totalRx: status.value?.network.allTimeRxBytes ?? status.value?.network.downloadTotalBytes ?? 0,
+      totalTx: status.value?.network.allTimeTxBytes ?? status.value?.network.uploadTotalBytes ?? 0,
+      systemdUnits: units,
+      monitors: localMonitors
+    };
+  }
+  const server = fleetServers.value.find(item => item.id === detailTarget.value);
+  if (!server) return null;
+  const rt = server.runtime;
+  const units = Object.entries(rt?.systemdUnits ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, state]) => ({ name, state }));
+  return {
+    isLocal: false,
+    server,
+    name: server.name,
+    role: server.role,
+    countryCode: server.countryCode,
+    state: server.state,
+    stateLabel: server.state === "online" ? tr("在线", "Online") : server.state === "waiting" ? tr("待接入", "Waiting") : tr("离线", "Offline"),
+    provider: server.provider || "",
+    providerUrl: server.providerUrl || "",
+    safeProviderUrl: safeExternalURL(server.providerUrl),
+    host: server.host || "",
+    hostname: rt?.hostname || "",
+    ipv4: rt?.ipv4 || "",
+    ipv6: rt?.ipv6 || "",
+    expiresAt: server.expiresAt || "",
+    daysUntilExpiry: server.daysUntilExpiry,
+    notes: server.notes || "",
+    os: rt?.os || "",
+    kernel: rt?.kernel || "",
+    arch: rt?.arch || "",
+    virtualization: rt?.virtualization || "",
+    cpuModel: rt?.cpuModel || "",
+    cpuCores: rt?.cpuCores || 0,
+    versionLabel: rt?.agentVersion ? `j-ui-agent v${rt.agentVersion}` : "—",
+    cpuPercent: rt?.cpuPercent ?? 0,
+    load: rt?.load ?? [],
+    memoryUsed: rt?.memory.usedBytes ?? 0,
+    memoryTotal: rt?.memory.totalBytes ?? 0,
+    memoryPercent: rt?.memory.percent ?? 0,
+    diskUsed: rt?.disk.usedBytes ?? 0,
+    diskTotal: rt?.disk.totalBytes ?? 0,
+    diskPercent: rt?.disk.percent ?? 0,
+    uptimeSeconds: rt?.uptimeSeconds ?? 0,
+    iface: rt?.interface || server.iface || "",
+    rxRate: rt?.rxBytesPerSecond ?? 0,
+    txRate: rt?.txBytesPerSecond ?? 0,
+    cycleUsedBytes: server.cycleUsedBytes,
+    quotaBytes: server.quotaBytes,
+    quotaPercent: serverTrafficPercent(server),
+    billingMode: server.billingMode || "bidirectional",
+    resetDay: server.resetDay || 1,
+    resetDaysLeft: server.resetDaysLeft,
+    cycleRx: server.cycleRx,
+    cycleTx: server.cycleTx,
+    totalRx: server.totalRx,
+    totalTx: server.totalTx,
+    lastSeenAt: server.lastSeenAt,
+    systemdUnits: units,
+    monitors: fleetMonitors.value.filter(item => item.serverId === server.id)
+  };
+});
+
+function openServerDetail(target: "local" | number) {
+  detailTarget.value = target;
+}
+
+function closeServerDetail() {
+  detailTarget.value = null;
+}
+
+async function copyDetailField(label: string, value: string) {
+  if (!value) return;
+  await act(async () => {
+    await writeClipboardText(value);
+    notice.value = tr(`已复制${label}`, `${label} copied`);
+  });
+}
+
+function openLocalMetaModal() {
+  const local = fleetOverview.value?.local;
+  localMetaError.value = "";
+  localMetaForm.provider = local?.provider ?? "";
+  localMetaForm.providerUrl = local?.providerUrl ?? "";
+  localMetaForm.expiresAt = local?.expiresAt ?? "";
+  localMetaForm.notes = local?.notes ?? "";
+  showLocalMetaModal.value = true;
+}
+
+async function saveLocalMetaModal() {
+  localMetaError.value = "";
+  localMetaSaving.value = true;
+  try {
+    const result = await request<{ local: FleetOverview["local"] }>("/api/v1/fleet/local", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: localMetaForm.provider,
+        providerUrl: localMetaForm.providerUrl,
+        expiresAt: localMetaForm.expiresAt,
+        notes: localMetaForm.notes
+      })
+    });
+    if (fleetOverview.value) {
+      fleetOverview.value = { ...fleetOverview.value, local: result.local };
+    } else {
+      await loadFleetOverview().catch(() => undefined);
+    }
+    showLocalMetaModal.value = false;
+    notice.value = tr("本机信息已更新", "Local server info updated");
+  } catch (caught) {
+    localMetaError.value = apiErrorMessage(caught, tr("保存本机信息失败", "Failed to save local server info"));
+  } finally {
+    localMetaSaving.value = false;
+  }
+}
+
+function editCurrentDetailServer() {
+  const current = detailView.value;
+  if (!current) return;
+  if (current.isLocal) {
+    openLocalMetaModal();
+    return;
+  }
+  if (current.server) {
+    openEditServerModal(current.server);
+  }
 }
 
 function monitorServerLabelFor(monitor: ServiceMonitorView) {
@@ -910,6 +1223,8 @@ function fillServerForm(server: RemoteServerView | null) {
   serverForm.role = server?.role ?? "";
   serverForm.countryCode = server?.countryCode ?? "";
   serverForm.host = server?.host ?? "";
+  serverForm.provider = server?.provider ?? "";
+  serverForm.providerUrl = server?.providerUrl ?? "";
   serverForm.billingMode = server?.billingMode || "bidirectional";
   serverForm.resetDay = server?.resetDay || 1;
   serverForm.quotaGB = server && server.quotaBytes > 0 ? Number((server.quotaBytes / BYTES_PER_GIB).toFixed(2)) : 0;
@@ -952,6 +1267,7 @@ async function saveServerModal() {
   }
   const payload: Record<string, unknown> = {
     name: serverForm.name, role: serverForm.role, countryCode: serverForm.countryCode, host: serverForm.host,
+    provider: serverForm.provider, providerUrl: serverForm.providerUrl,
     billingMode: serverForm.billingMode, resetDay, quotaBytes: Math.round(quotaGB * BYTES_PER_GIB),
     expiresAt: serverForm.expiresAt, notes: serverForm.notes
   };
@@ -1164,18 +1480,108 @@ onBeforeUnmount(() => {
   if (previewCopyTimer !== null) window.clearTimeout(previewCopyTimer);
 });
 
+function applyDashboardPayload(data: BootstrapDashboard) {
+  nodes.value = data.nodes ?? [];
+  if (!residentialEligibleNodes.value.some(node => node.id === residentialForm.nodeId)) {
+    residentialForm.nodeId = residentialEligibleNodes.value[0]?.id ?? 0;
+  }
+  outbounds.value = data.outbounds ?? [];
+  if (data.outboundStrategy) {
+    outboundStrategy.value = data.outboundStrategy;
+    outboundStrategyDraft.value = data.outboundStrategy;
+  }
+  if (data.status) {
+    const next = normalizeStatus(data.status);
+    status.value = next;
+    pushNetworkSample(next);
+  }
+  if (data.subscription) {
+    subscription.value = data.subscription;
+  }
+  if (data.systemInfo) {
+    systemInfo.value = data.systemInfo;
+    countryCodeDraft.value = String(data.systemInfo.countryCode || "").toUpperCase();
+  }
+  if (data.serverName !== undefined) {
+    serverName.value = data.serverName;
+    serverNameDraft.value = data.serverName;
+  }
+  if (data.publicHost !== undefined) {
+    publicHost.value = data.publicHost;
+  }
+  if (data.nodePortSettings) {
+    nodeStartPort.value = data.nodePortSettings.startPort;
+    nodeStartPortDraft.value = data.nodePortSettings.startPort;
+    nextNodePort.value = data.nodePortSettings.nextPort;
+  }
+  if (data.protocolPrerequisites) {
+    Object.assign(protocolPrerequisites, data.protocolPrerequisites);
+    Object.assign(protocolPrerequisitesDraft, data.protocolPrerequisites);
+  }
+  if (data.trafficSettings) {
+    applyTrafficSettingsToForm(data.trafficSettings);
+  }
+  if (data.subscriptionRules) {
+    subscriptionRules.directDomains = data.subscriptionRules.directDomains ?? [];
+    subscriptionRules.proxyDomains = data.subscriptionRules.proxyDomains ?? [];
+    subscriptionRules.blockQuic = data.subscriptionRules.blockQuic;
+    rulesForm.directText = subscriptionRules.directDomains.join("\n");
+    rulesForm.proxyText = subscriptionRules.proxyDomains.join("\n");
+    rulesForm.blockQuic = subscriptionRules.blockQuic;
+  }
+  if (data.fleetOverview) {
+    fleetOverview.value = data.fleetOverview;
+  }
+  if (data.landing) {
+    landingEnabled.value = Boolean(data.landing.enabled);
+  }
+}
+
 async function bootstrap() {
   try {
-    const result = await request<{ language: Language }>("/api/v1/settings/language");
-    applyLanguage(result.language);
-  } catch {
-    applyLanguage("zh-CN");
-  }
-  try {
-    const current = await request<Session>("/api/v1/auth/session");
-    await acceptSession(current);
-  } catch {
-    session.value = null;
+    try {
+      const boot = await request<BootstrapResponse>("/api/v1/bootstrap");
+      applyLanguage(boot.language === "en" ? "en" : "zh-CN");
+      if (boot.authenticated && boot.session) {
+        session.value = boot.session;
+        setCSRF(boot.session.csrfToken);
+        if (!boot.session.setupRequired) {
+          if (boot.dashboard) {
+            applyDashboardPayload(boot.dashboard);
+          } else {
+            try {
+              await refreshAll();
+            } catch (caught) {
+              const apiError = caught as ApiError;
+              error.value = apiError.message ?? tr("部分页面数据加载失败，请重试", "Some page data failed to load; please retry");
+            }
+          }
+          connectEvents();
+        }
+      } else {
+        session.value = null;
+      }
+      return;
+    } catch (caught) {
+      const code = (caught as Partial<ApiError> | null)?.code;
+      if (code && code !== "not_found") {
+        applyLanguage("zh-CN");
+        session.value = null;
+        return;
+      }
+    }
+    try {
+      const result = await request<{ language: Language }>("/api/v1/settings/language");
+      applyLanguage(result.language);
+    } catch {
+      applyLanguage("zh-CN");
+    }
+    try {
+      const current = await request<Session>("/api/v1/auth/session");
+      await acceptSession(current);
+    } catch {
+      session.value = null;
+    }
   } finally {
     loading.value = false;
   }
@@ -1228,6 +1634,25 @@ async function finishSetup() {
 }
 
 async function refreshAll() {
+  try {
+    const boot = await request<BootstrapResponse>("/api/v1/bootstrap");
+    if (boot.authenticated && boot.dashboard) {
+      if (boot.language === "en" || boot.language === "zh-CN") {
+        applyLanguage(boot.language);
+      }
+      if (boot.session) {
+        session.value = boot.session;
+        setCSRF(boot.session.csrfToken);
+      }
+      applyDashboardPayload(boot.dashboard);
+      return;
+    }
+  } catch (caught) {
+    const code = (caught as Partial<ApiError> | null)?.code;
+    if (code && code !== "not_found") {
+      throw caught;
+    }
+  }
   const results = await Promise.allSettled([
     loadNodes(), loadOutbounds(), loadStatus(), loadSubscription(), loadSystemInfo(),
     loadServerName(), loadPublicHost(), loadNodePortSettings(), loadProtocolPrerequisites(),
@@ -1504,6 +1929,8 @@ async function submitCalibration() {
     role: server.role,
     countryCode: server.countryCode,
     host: server.host,
+    provider: server.provider,
+    providerUrl: server.providerUrl,
     billingMode: trafficForm.billingMode,
     resetDay,
     quotaBytes: Math.round(quotaGB * BYTES_PER_GIB),
@@ -2363,12 +2790,12 @@ function outboundGeoSubtitle(node: NodeRecord): string {
                 <span>{{ tr("操作", "Actions") }}</span>
               </div>
               <div class="fleet-row" data-server="local">
-                <div class="fleet-main">
+                <button class="fleet-main fleet-main-trigger" type="button" data-op="server-detail" :title="tr('查看本机详细信息', 'View local server details')" @click="openServerDetail('local')">
                   <span class="status-dot" :class="{ err: status?.services.singBox !== 'active' }"></span>
                   <CountryFlag :code="countryCode" />
                   <span class="row-name" :title="serverName || 'J-UI'">{{ serverName || "J-UI" }}</span>
                   <span class="role-tag">{{ tr("主控", "Hub") }}</span>
-                </div>
+                </button>
                 <div class="mini-metric" :title="`CPU ${(status?.cpuPercent ?? 0).toFixed(1)}%`">
                   <div class="mini-head"><span class="mini-mobile-label">CPU</span><b class="num">{{ (status?.cpuPercent ?? 0).toFixed(0) }}%</b></div>
                   <div class="bar-track"><div class="bar-fill" :style="{ width: Math.min(100, status?.cpuPercent ?? 0) + '%' }"></div></div>
@@ -2381,18 +2808,18 @@ function outboundGeoSubtitle(node: NodeRecord): string {
                   <div class="mini-head"><span class="mini-mobile-label">{{ tr("流量", "Traffic") }}</span><b class="num">{{ bytes(cycleUsedBytes) }} / {{ cycleQuotaBytes > 0 ? bytes(cycleQuotaBytes) : "∞" }}</b></div>
                   <div class="bar-track"><div class="bar-fill" :style="{ width: cycleQuotaBytes > 0 ? Math.min(100, trafficQuotaPercent) + '%' : '0%' }"></div></div>
                 </div>
-                <span class="expiry-text">{{ tr("本机", "Local") }}</span>
+                <span class="expiry-text" :class="{ warn: fleetOverview?.local.daysUntilExpiry !== undefined && fleetOverview?.local.daysUntilExpiry !== null && fleetOverview.local.daysUntilExpiry <= 14 && fleetOverview.local.daysUntilExpiry > 3, danger: fleetOverview?.local.daysUntilExpiry !== undefined && fleetOverview?.local.daysUntilExpiry !== null && fleetOverview.local.daysUntilExpiry <= 3 }">{{ localServerExpiry() }}</span>
                 <div class="row-actions">
                   <button class="btn-text" type="button" title="校准流量" aria-label="校准流量" @click="openTrafficCalibration"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-4"/><circle cx="12" cy="14" r="1"/></svg>{{ tr("校准", "Calibrate") }}</button>
                 </div>
               </div>
               <div v-for="server in fleetServers" :key="server.id" class="fleet-row" :class="{ 'is-offline': server.state === 'offline' }" :data-server="server.id">
-                <div class="fleet-main">
+                <button class="fleet-main fleet-main-trigger" type="button" data-op="server-detail" :title="tr('查看服务器详细信息', 'View server details')" @click="openServerDetail(server.id)">
                   <span class="status-dot" :class="{ err: server.state === 'offline', warn: server.state === 'waiting' }" :title="server.state"></span>
                   <CountryFlag :code="server.countryCode" />
                   <span class="row-name" :title="server.name">{{ server.name }}</span>
                   <span v-if="server.role" class="role-tag" :title="server.role">{{ server.role }}</span>
-                </div>
+                </button>
                 <div class="mini-metric" :title="`CPU ${(server.runtime?.cpuPercent ?? 0).toFixed(1)}%`">
                   <div class="mini-head"><span class="mini-mobile-label">CPU</span><b class="num">{{ (server.runtime?.cpuPercent ?? 0).toFixed(0) }}%</b></div>
                   <div class="bar-track"><div class="bar-fill" :style="{ width: Math.min(100, server.runtime?.cpuPercent ?? 0) + '%' }"></div></div>
@@ -2607,6 +3034,227 @@ function outboundGeoSubtitle(node: NodeRecord): string {
     </div>
 
     <!-- Modals -->
+    <div v-if="detailView" class="modal-backdrop" @click.self="closeServerDetail">
+      <section class="modal modal-lg server-detail-modal" role="dialog" aria-modal="true" aria-labelledby="server-detail-title" data-testid="server-detail-modal">
+        <div class="modal-head detail-modal-head">
+          <div class="detail-title-group">
+            <CountryFlag :code="detailView.countryCode" />
+            <h2 id="server-detail-title">{{ detailView.name }}</h2>
+            <span v-if="detailView.role" class="role-tag">{{ detailView.role }}</span>
+            <span class="status-pill" :class="{ muted: detailView.state === 'waiting', err: detailView.state === 'offline' }">{{ detailView.stateLabel }}</span>
+          </div>
+          <div class="modal-head-actions">
+            <a
+              v-if="detailView.safeProviderUrl"
+              class="btn-primary detail-provider-link"
+              :href="detailView.safeProviderUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="server-provider-link"
+            >
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              {{ detailView.provider ? tr(`打开 ${detailView.provider}`, `Open ${detailView.provider}`) : tr("打开官网", "Open Website") }}
+            </a>
+            <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="closeServerDetail"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+          </div>
+        </div>
+
+        <div class="detail-metrics-strip">
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">CPU</span>
+            <strong class="num">{{ detailView.cpuPercent.toFixed(1) }}%</strong>
+            <div class="bar-track"><div class="bar-fill" :style="{ width: Math.min(100, detailView.cpuPercent) + '%' }"></div></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">{{ tr("内存", "Memory") }}</span>
+            <strong class="num">{{ detailView.memoryPercent.toFixed(0) }}% <small v-if="detailView.memoryTotal > 0">{{ bytes(detailView.memoryUsed) }} / {{ bytes(detailView.memoryTotal) }}</small></strong>
+            <div class="bar-track"><div class="bar-fill ok" :style="{ width: Math.min(100, detailView.memoryPercent) + '%' }"></div></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">{{ tr("磁盘", "Disk") }}</span>
+            <strong class="num">{{ detailView.diskPercent.toFixed(0) }}% <small v-if="detailView.diskTotal > 0">{{ bytes(detailView.diskUsed) }} / {{ bytes(detailView.diskTotal) }}</small></strong>
+            <div class="bar-track"><div class="bar-fill warn" :style="{ width: Math.min(100, detailView.diskPercent) + '%' }"></div></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">{{ tr("实时网速", "Network") }}</span>
+            <strong class="num detail-rate-pair"><span class="net-down">↓ {{ bytes(detailView.rxRate) }}/s</span><span class="net-up">↑ {{ bytes(detailView.txRate) }}/s</span></strong>
+            <span class="detail-metric-sub num">{{ tr("运行时长", "Uptime") }} {{ uptime(detailView.uptimeSeconds) }}</span>
+          </div>
+        </div>
+
+        <div class="detail-sections-grid">
+          <div class="detail-section">
+            <h3>{{ tr("服务商与接入", "Provider & Access") }}</h3>
+            <div class="detail-kv-list">
+              <div class="detail-kv">
+                <span>{{ tr("服务商", "Provider") }}</span>
+                <strong>{{ detailView.provider || "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("官网 / 控制台", "Website") }}</span>
+                <span class="detail-kv-actions">
+                  <template v-if="detailView.safeProviderUrl">
+                    <a class="detail-inline-link" :href="detailView.safeProviderUrl" target="_blank" rel="noopener noreferrer">{{ detailView.safeProviderUrl }}</a>
+                    <button class="btn-icon" type="button" :title="tr('复制链接', 'Copy URL')" :aria-label="tr('复制链接', 'Copy URL')" @click="copyDetailField(tr('官网链接', 'Website URL'), detailView.safeProviderUrl)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                  </template>
+                  <button v-else class="btn-text detail-add-link" type="button" @click="editCurrentDetailServer">{{ tr("添加官网链接", "Add website link") }}</button>
+                </span>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("主机地址", "Host") }}</span>
+                <span class="detail-kv-actions">
+                  <strong class="num">{{ detailView.host || "—" }}</strong>
+                  <button v-if="detailView.host" class="btn-icon" type="button" :title="tr('复制地址', 'Copy host')" :aria-label="tr('复制地址', 'Copy host')" @click="copyDetailField(tr('主机地址', 'Host'), detailView.host)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </span>
+              </div>
+              <div class="detail-kv">
+                <span>IPv4</span>
+                <span class="detail-kv-actions">
+                  <strong class="num">{{ detailView.ipv4 || "—" }}</strong>
+                  <button v-if="detailView.ipv4" class="btn-icon" type="button" :title="tr('复制 IPv4', 'Copy IPv4')" :aria-label="tr('复制 IPv4', 'Copy IPv4')" @click="copyDetailField('IPv4', detailView.ipv4)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </span>
+              </div>
+              <div v-if="detailView.ipv6" class="detail-kv">
+                <span>IPv6</span>
+                <span class="detail-kv-actions">
+                  <strong class="num">{{ detailView.ipv6 }}</strong>
+                  <button class="btn-icon" type="button" :title="tr('复制 IPv6', 'Copy IPv6')" :aria-label="tr('复制 IPv6', 'Copy IPv6')" @click="copyDetailField('IPv6', detailView.ipv6)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+                </span>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("主机名", "Hostname") }}</span>
+                <strong class="num">{{ detailView.hostname || "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("国家 / 地区", "Country") }}</span>
+                <strong>{{ countryLabel(detailView.countryCode) }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("到期时间", "Expiry") }}</span>
+                <strong class="num">
+                  <template v-if="detailView.expiresAt">
+                    {{ detailView.expiresAt }}
+                    <span v-if="detailView.daysUntilExpiry !== undefined && detailView.daysUntilExpiry !== null" class="detail-expiry-note" :class="{ warn: detailView.daysUntilExpiry <= 14 && detailView.daysUntilExpiry > 3, danger: detailView.daysUntilExpiry <= 3 }">
+                      ({{ detailView.daysUntilExpiry < 0 ? tr(`已过期 ${Math.abs(detailView.daysUntilExpiry)} 天`, `Expired ${Math.abs(detailView.daysUntilExpiry)}d`) : tr(`剩 ${detailView.daysUntilExpiry} 天`, `${detailView.daysUntilExpiry}d left`) }})
+                    </span>
+                  </template>
+                  <template v-else>—</template>
+                </strong>
+              </div>
+              <div v-if="detailView.notes" class="detail-kv detail-kv-notes">
+                <span>{{ tr("备注", "Notes") }}</span>
+                <strong>{{ detailView.notes }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="detail-section">
+            <h3>{{ tr("系统与硬件", "System & Hardware") }}</h3>
+            <div class="detail-kv-list">
+              <div class="detail-kv">
+                <span>{{ tr("操作系统", "OS") }}</span>
+                <strong>{{ detailView.os || "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("内核", "Kernel") }}</span>
+                <strong class="num">{{ detailView.kernel || "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>CPU</span>
+                <strong>{{ detailView.cpuModel || "—" }}<template v-if="detailView.cpuCores > 0"> ({{ detailView.cpuCores }} vCPU)</template></strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("架构 / 虚拟化", "Arch / Virt") }}</span>
+                <strong class="num">{{ [detailView.arch, detailView.virtualization].filter(Boolean).join(" · ") || "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("系统负载", "Load Avg") }}</span>
+                <strong class="num">{{ detailView.load.length ? detailView.load.map(v => v.toFixed(2)).join(" / ") : "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ tr("主网卡", "Interface") }}</span>
+                <strong class="num">{{ detailView.iface || "—" }}</strong>
+              </div>
+              <div class="detail-kv">
+                <span>{{ detailView.isLocal ? tr("核心版本", "Core Version") : tr("探针版本", "Agent Version") }}</span>
+                <strong class="num">{{ detailView.versionLabel }}</strong>
+              </div>
+              <div v-if="!detailView.isLocal && detailView.lastSeenAt" class="detail-kv">
+                <span>{{ tr("最近上报", "Last Report") }}</span>
+                <strong class="num">{{ displayDateTime(new Date(detailView.lastSeenAt * 1000).toISOString()) }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="detail-section detail-section-wide">
+            <h3>{{ tr("流量与账单", "Traffic & Billing") }}</h3>
+            <div class="detail-traffic-summary">
+              <div class="detail-traffic-head">
+                <strong class="num">{{ bytes(detailView.cycleUsedBytes) }} / {{ detailView.quotaBytes > 0 ? bytes(detailView.quotaBytes) : "∞" }}</strong>
+                <span class="num">{{ billingModeLabel(detailView.billingMode) }} · {{ tr(`每月 ${detailView.resetDay} 日重置`, `Resets day ${detailView.resetDay}`) }}<template v-if="detailView.resetDaysLeft !== undefined"> · {{ tr(`距重置 ${detailView.resetDaysLeft} 天`, `Reset in ${detailView.resetDaysLeft}d`) }}</template></span>
+              </div>
+              <div v-if="detailView.quotaBytes > 0" class="bar-track"><div class="bar-fill" :class="{ warn: detailView.quotaPercent >= 80 && detailView.quotaPercent < 95, err: detailView.quotaPercent >= 95 }" :style="{ width: detailView.quotaPercent + '%' }"></div></div>
+              <div class="detail-traffic-grid num">
+                <span>{{ tr("本月入站", "Cycle RX") }}: <strong>{{ bytes(detailView.cycleRx) }}</strong></span>
+                <span>{{ tr("本月出站", "Cycle TX") }}: <strong>{{ bytes(detailView.cycleTx) }}</strong></span>
+                <span>{{ tr("累计入站", "Total RX") }}: <strong>{{ bytes(detailView.totalRx) }}</strong></span>
+                <span>{{ tr("累计出站", "Total TX") }}: <strong>{{ bytes(detailView.totalTx) }}</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="detailView.systemdUnits.length || detailView.monitors.length" class="detail-section detail-section-wide">
+            <h3>{{ tr("关联服务与心跳", "Services & Heartbeats") }}</h3>
+            <div v-if="detailView.systemdUnits.length" class="detail-unit-pills">
+              <span v-for="unit in detailView.systemdUnits" :key="unit.name" class="detail-unit-pill" :class="{ ok: unit.state === 'active', err: unit.state !== 'active' }">
+                <span class="status-dot" :class="{ err: unit.state !== 'active' }"></span>
+                <span class="num">{{ unit.name }}</span>
+                <small>{{ unit.state }}</small>
+              </span>
+            </div>
+            <div v-if="detailView.monitors.length" class="detail-monitor-list">
+              <div v-for="monitor in detailView.monitors" :key="monitor.id" class="detail-monitor-item">
+                <span class="status-dot" :class="{ err: monitor.lastStatus === 'down', warn: monitor.lastStatus === 'degraded' || monitor.lastStatus === 'unknown' }"></span>
+                <strong>{{ monitor.name }}</strong>
+                <span class="monitor-tag">{{ monitorKindTag(monitor) }}</span>
+                <span class="detail-monitor-target num">{{ monitor.target }}</span>
+                <span class="monitor-meta num" :class="{ err: monitor.lastStatus === 'down' }">{{ monitorRowStatus(monitor) }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer-actions">
+          <button v-if="!detailView.isLocal && detailView.server" class="btn-soft modal-secondary-left" type="button" @click="showInstallForServer(detailView.server)">{{ tr("安装命令", "Install Command") }}</button>
+          <button v-if="detailView.isLocal" class="btn-soft modal-secondary-left" type="button" @click="openTrafficCalibration">{{ tr("校准流量", "Calibrate Traffic") }}</button>
+          <button class="btn-soft" type="button" @click="editCurrentDetailServer">{{ detailView.isLocal ? tr("编辑本机信息", "Edit Local Info") : tr("编辑服务器", "Edit Server") }}</button>
+          <button class="btn-ghost" type="button" @click="closeServerDetail">{{ tr("关闭", "Close") }}</button>
+        </div>
+      </section>
+    </div>
+
+    <div v-if="showLocalMetaModal" class="modal-backdrop" @click.self="showLocalMetaModal = false">
+      <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="local-meta-modal-title">
+        <div class="modal-head">
+          <h2 id="local-meta-modal-title">{{ tr("编辑本机信息", "Edit Local Server Info") }}</h2>
+          <button class="btn-icon" type="button" :title="tr('关闭', 'Close')" :aria-label="tr('关闭', 'Close')" @click="showLocalMetaModal = false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <p v-if="localMetaError" class="alert error">{{ localMetaError }}</p>
+        <form @submit.prevent="saveLocalMetaModal">
+          <div class="form-grid">
+            <div class="field"><label for="local-provider">{{ tr("服务商", "Provider") }}</label><input id="local-provider" v-model.trim="localMetaForm.provider" maxlength="64" :placeholder="tr('如 DataWave / AWS', 'e.g. DataWave / AWS')"></div>
+            <div class="field"><label for="local-expires">{{ tr("到期日", "Expiry Date") }}</label><input id="local-expires" v-model.trim="localMetaForm.expiresAt" type="date"></div>
+          </div>
+          <div class="field"><label for="local-provider-url">{{ tr("服务商官网 / 控制台链接", "Provider Website / Console URL") }}</label><input id="local-provider-url" v-model.trim="localMetaForm.providerUrl" type="url" maxlength="512" placeholder="https://example.com/console"></div>
+          <div class="field"><label for="local-notes">{{ tr("备注", "Notes") }}</label><input id="local-notes" v-model.trim="localMetaForm.notes" maxlength="500" :placeholder="tr('如 续费价格、用途说明', 'e.g. renewal price, usage notes')"></div>
+          <div class="modal-footer-actions">
+            <button class="btn-ghost" type="button" @click="showLocalMetaModal = false">{{ tr("取消", "Cancel") }}</button>
+            <button class="btn-primary" type="submit" :disabled="localMetaSaving">{{ localMetaSaving ? tr("保存中…", "Saving…") : tr("保存本机信息", "Save Info") }}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
     <div v-if="showServerModal" class="modal-backdrop" @click.self="showServerModal = false">
       <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="server-modal-title">
         <div class="modal-head">
@@ -2620,6 +3268,8 @@ function outboundGeoSubtitle(node: NodeRecord): string {
             <div class="field"><label for="server-role">{{ tr("角色标签", "Role") }}</label><input id="server-role" v-model.trim="serverForm.role" maxlength="32" :placeholder="tr('如 应用 / 边缘节点', 'e.g. App / Edge')"></div>
             <div class="field"><label for="server-country">{{ tr("国家 / 地区", "Country / Region") }}</label><DropdownField v-model="serverForm.countryCode" :options="countryOptions" :theme="theme" :language="language" input-id="server-country" menu-id="server-country-menu" :placeholder="tr('搜索国家或代码（如 AU）', 'Search country or code (e.g. AU)')" :trigger-label="tr('国家', 'country')" leading-flag searchable /></div>
             <div class="field"><label for="server-host">{{ tr("主机地址", "Host") }}</label><input id="server-host" v-model.trim="serverForm.host" maxlength="253" placeholder="203.0.113.10"></div>
+            <div class="field"><label for="server-provider">{{ tr("服务商", "Provider") }}</label><input id="server-provider" v-model.trim="serverForm.provider" maxlength="64" :placeholder="tr('如 AWS Lightsail / Vultr', 'e.g. AWS Lightsail / Vultr')"></div>
+            <div class="field"><label for="server-provider-url">{{ tr("服务商官网 / 控制台", "Provider Website") }}</label><input id="server-provider-url" v-model.trim="serverForm.providerUrl" type="url" maxlength="512" placeholder="https://lightsail.aws.amazon.com"></div>
             <div class="field"><label for="server-quota">{{ tr("月流量配额", "Monthly Quota") }} (GB)</label><input id="server-quota" v-model.number="serverForm.quotaGB" type="number" min="0" step="0.1"></div>
             <div class="field"><label for="server-reset-day">{{ tr("账单重置日", "Reset Day") }} (1-28)</label><input id="server-reset-day" v-model.number="serverForm.resetDay" type="number" min="1" max="28" required></div>
             <div class="field"><label for="server-expires">{{ tr("到期日", "Expiry Date") }}</label><input id="server-expires" v-model.trim="serverForm.expiresAt" type="date"></div>

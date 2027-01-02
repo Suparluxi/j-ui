@@ -4,6 +4,7 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -36,6 +37,7 @@ const (
 	MinIntervalSec     = 5
 	MaxIntervalSec     = 120
 	MaxWatchUnits      = 20
+	LocalServerMetaKey = "local_server_meta"
 )
 
 var (
@@ -53,12 +55,21 @@ type ServerInput struct {
 	Role                string
 	CountryCode         string
 	Host                string
+	Provider            string
+	ProviderURL         string
 	BillingMode         string
 	ResetDay            int
 	QuotaBytes          uint64
 	ExpiresAt           string
 	Notes               string
 	CalibratedUsedBytes *uint64
+}
+
+type LocalMetaInput struct {
+	Provider    string
+	ProviderURL string
+	ExpiresAt   string
+	Notes       string
 }
 
 type MonitorInput struct {
@@ -224,21 +235,26 @@ func (s *Service) HandleReport(ctx context.Context, token string, report model.A
 	state.lastSeenAt = now.Unix()
 	s.dirty[server.ID] = true
 	s.runtime[server.ID] = model.RemoteRuntime{
-		Hostname:      report.Hostname,
-		OS:            report.OS,
-		Arch:          report.Arch,
-		Kernel:        report.Kernel,
-		AgentVersion:  report.AgentVersion,
-		UptimeSeconds: report.UptimeSeconds,
-		CPUPercent:    report.CPUPercent,
-		Load:          report.Load,
-		Memory:        report.Memory,
-		Disk:          report.Disk,
-		Interface:     report.Network.Interface,
-		RXRate:        report.Network.RXBytesPerSecond,
-		TXRate:        report.Network.TXBytesPerSecond,
-		SystemdUnits:  report.SystemdUnits,
-		ReportedAt:    now.Unix(),
+		Hostname:       report.Hostname,
+		OS:             report.OS,
+		Arch:           report.Arch,
+		Kernel:         report.Kernel,
+		CPUModel:       strings.TrimSpace(report.CPUModel),
+		CPUCores:       report.CPUCores,
+		Virtualization: strings.TrimSpace(report.Virtualization),
+		IPv4:           strings.TrimSpace(report.IPv4),
+		IPv6:           strings.TrimSpace(report.IPv6),
+		AgentVersion:   report.AgentVersion,
+		UptimeSeconds:  report.UptimeSeconds,
+		CPUPercent:     report.CPUPercent,
+		Load:           report.Load,
+		Memory:         report.Memory,
+		Disk:           report.Disk,
+		Interface:      report.Network.Interface,
+		RXRate:         report.Network.RXBytesPerSecond,
+		TXRate:         report.Network.TXBytesPerSecond,
+		SystemdUnits:   report.SystemdUnits,
+		ReportedAt:     now.Unix(),
 	}
 	effective := server
 	effective.CycleKey = state.cycleKey
@@ -448,6 +464,24 @@ func ValidUnitName(value string) bool {
 	return unitNamePattern.MatchString(value)
 }
 
+func validateProviderFields(provider, providerURL string) (string, string, error) {
+	provider = strings.TrimSpace(provider)
+	if len([]rune(provider)) > 64 || hasControl(provider) {
+		return "", "", validationError("服务商名称不能超过 64 个字符")
+	}
+	providerURL = strings.TrimSpace(providerURL)
+	if providerURL != "" {
+		if len(providerURL) > 512 || hasControl(providerURL) {
+			return "", "", validationError("服务商官网链接长度不能超过 512 个字符")
+		}
+		parsed, err := url.Parse(providerURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
+			return "", "", validationError("服务商官网链接必须以 http:// 或 https:// 开头")
+		}
+	}
+	return provider, providerURL, nil
+}
+
 func validateServerInput(input ServerInput, existing *model.RemoteServer) (ServerInput, error) {
 	input.Name = strings.TrimSpace(input.Name)
 	if input.Name == "" {
@@ -472,6 +506,11 @@ func validateServerInput(input ServerInput, existing *model.RemoteServer) (Serve
 	input.Host = strings.TrimSpace(input.Host)
 	if len(input.Host) > 253 || strings.ContainsAny(input.Host, " \t\r\n/") || hasControl(input.Host) {
 		return input, validationError("主机地址格式无效")
+	}
+	var err error
+	input.Provider, input.ProviderURL, err = validateProviderFields(input.Provider, input.ProviderURL)
+	if err != nil {
+		return input, err
 	}
 	input.Notes = strings.TrimSpace(input.Notes)
 	if len([]rune(input.Notes)) > 500 || hasControl(input.Notes) {
@@ -520,6 +559,8 @@ func (s *Service) CreateServer(ctx context.Context, input ServerInput) (model.Re
 		Role:        input.Role,
 		CountryCode: input.CountryCode,
 		Host:        input.Host,
+		Provider:    input.Provider,
+		ProviderURL: input.ProviderURL,
 		TokenHash:   secure.HashToken(token),
 		BillingMode: input.BillingMode,
 		ResetDay:    input.ResetDay,
@@ -548,6 +589,8 @@ func (s *Service) UpdateServer(ctx context.Context, id int64, input ServerInput)
 	updated.Role = input.Role
 	updated.CountryCode = input.CountryCode
 	updated.Host = input.Host
+	updated.Provider = input.Provider
+	updated.ProviderURL = input.ProviderURL
 	updated.BillingMode = input.BillingMode
 	updated.ResetDay = input.ResetDay
 	updated.QuotaBytes = input.QuotaBytes
@@ -843,8 +886,58 @@ func (s *Service) Overview(ctx context.Context) (model.FleetOverview, error) {
 	return overview, nil
 }
 
+// LocalMeta 读取本机主控的服务商、官网链接、到期日与备注信息。
+func (s *Service) LocalMeta(ctx context.Context) model.LocalServerMeta {
+	raw, err := s.store.Setting(ctx, LocalServerMetaKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return model.LocalServerMeta{}
+	}
+	var meta model.LocalServerMeta
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return model.LocalServerMeta{}
+	}
+	return meta
+}
+
+// UpdateLocalMeta 校验并保存本机主控的服务商与账单元信息。
+func (s *Service) UpdateLocalMeta(ctx context.Context, input LocalMetaInput) (model.FleetLocal, error) {
+	provider, providerURL, err := validateProviderFields(input.Provider, input.ProviderURL)
+	if err != nil {
+		return model.FleetLocal{}, err
+	}
+	expiresAt := strings.TrimSpace(input.ExpiresAt)
+	if expiresAt != "" {
+		if _, parseErr := time.Parse("2006-01-02", expiresAt); parseErr != nil {
+			return model.FleetLocal{}, validationError("到期日格式必须为 YYYY-MM-DD")
+		}
+	}
+	notes := strings.TrimSpace(input.Notes)
+	if len([]rune(notes)) > 500 || hasControl(notes) {
+		return model.FleetLocal{}, validationError("备注不能超过 500 个字符")
+	}
+	encoded, err := json.Marshal(model.LocalServerMeta{
+		Provider:    provider,
+		ProviderURL: providerURL,
+		ExpiresAt:   expiresAt,
+		Notes:       notes,
+	})
+	if err != nil {
+		return model.FleetLocal{}, err
+	}
+	if err := s.store.SetSetting(ctx, LocalServerMetaKey, string(encoded)); err != nil {
+		return model.FleetLocal{}, err
+	}
+	return s.localSummary(ctx), nil
+}
+
+// LocalSummary 返回本机主控的完整概览（含服务商元信息、硬件参数与到期倒计时）。
+func (s *Service) LocalSummary(ctx context.Context) model.FleetLocal {
+	return s.localSummary(ctx)
+}
+
 func (s *Service) localSummary(ctx context.Context) model.FleetLocal {
 	info := monitor.SystemInfo()
+	meta := s.LocalMeta(ctx)
 	name, _ := s.store.Setting(ctx, "server_name")
 	if strings.TrimSpace(name) == "" {
 		name = "J-UI"
@@ -855,12 +948,23 @@ func (s *Service) localSummary(ctx context.Context) model.FleetLocal {
 		country = info.CountryCode
 	}
 	return model.FleetLocal{
-		Name:        strings.TrimSpace(name),
-		Host:        strings.TrimSpace(host),
-		Hostname:    info.Hostname,
-		CountryCode: strings.ToUpper(country),
-		OS:          info.OS,
-		Arch:        info.Arch,
+		Name:            strings.TrimSpace(name),
+		Host:            strings.TrimSpace(host),
+		Hostname:        info.Hostname,
+		CountryCode:     strings.ToUpper(country),
+		Provider:        meta.Provider,
+		ProviderURL:     meta.ProviderURL,
+		ExpiresAt:       meta.ExpiresAt,
+		DaysUntilExpiry: DaysUntilExpiry(meta.ExpiresAt, s.nowFunc()),
+		Notes:           meta.Notes,
+		OS:              info.OS,
+		Kernel:          info.Kernel,
+		Arch:            info.Arch,
+		CPUModel:        info.CPUModel,
+		CPUCores:        info.CPUCores,
+		Virtualization:  info.Virtualization,
+		IPv4:            info.IPv4,
+		IPv6:            info.IPv6,
 	}
 }
 

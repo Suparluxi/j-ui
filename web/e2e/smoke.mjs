@@ -613,6 +613,8 @@ try {
   await serverModal.getByLabel("国家 / 地区").fill("AU");
   await page.locator("#server-country-menu .dropdown-option[data-value='AU']").click();
   await serverModal.getByLabel("主机地址").fill("203.0.113.10");
+  await serverModal.getByLabel("服务商", { exact: true }).fill("AWS Lightsail");
+  await serverModal.getByLabel("服务商官网 / 控制台").fill("https://lightsail.aws.amazon.com");
   await serverModal.getByLabel("月流量配额").fill("3072");
   await serverModal.getByLabel("到期日").fill("2027-06-30");
   await serverModal.getByRole("button", { name: "保存服务器" }).click();
@@ -628,6 +630,15 @@ try {
   assert.ok((await fleetCard.locator(".fleet-row").nth(1).textContent()).includes("Sydney Edge"));
   assert.ok((await fleetCard.locator(".fleet-row").nth(1).locator("button[aria-label^='安装命令']").textContent()).includes("安装命令"), "install command keeps short text");
   assert.equal(await fleetCard.locator(".fleet-row").nth(1).locator(".mini-metric").count(), 3);
+  await fleetCard.locator(".fleet-row").nth(1).locator("[data-op='server-detail']").click();
+  const detailModal = page.locator("[data-testid='server-detail-modal']");
+  await detailModal.waitFor();
+  assert.ok((await detailModal.textContent())?.includes("AWS Lightsail"), "detail modal should show server provider");
+  const providerLink = detailModal.locator("[data-testid='server-provider-link']");
+  assert.equal(await providerLink.getAttribute("href"), "https://lightsail.aws.amazon.com/");
+  assert.equal(await providerLink.getAttribute("target"), "_blank");
+  await detailModal.locator(".modal-head button[aria-label='关闭']").click();
+  await isClosed("[data-testid='server-detail-modal']");
 
   // ---------- 5. Heartbeats: add monitor + immediate check ----------
   const monitorsCard = page.locator("[data-card='heartbeats']");
@@ -774,6 +785,7 @@ try {
   await settingsModal.locator(".country-setting .dropdown-trigger").click();
   const optionFlags = settingsModal.locator(".dropdown-menu .country-flag");
   assert.equal(await optionFlags.count(), 249, "country dropdown options should render all 249 ISO flags");
+  await page.waitForFunction(() => document.querySelectorAll(".settings-modal .dropdown-menu .country-flag[data-flag-fallback='true']").length === 0);
   assert.equal(await settingsModal.locator(".dropdown-menu .country-flag[data-flag-fallback='true']").count(), 0, "no ISO country option should fall back to unknown globe icon");
   assert.equal(await settingsModal.locator(".dropdown-menu .country-flag").first().textContent(), "", "country option flags must not show letter codes");
   for (const code of ["GM", "GN", "GP", "GQ", "GS"]) {

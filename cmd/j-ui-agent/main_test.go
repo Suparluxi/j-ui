@@ -266,3 +266,21 @@ func TestSendReport(t *testing.T) {
 		t.Fatalf("unauthorized report err = %v", err)
 	}
 }
+
+func TestParseCPUInfoAndDetectVirtualization(t *testing.T) {
+	cpuinfo := "processor\t: 0\nmodel name\t: Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz\n\nprocessor\t: 1\nmodel name\t: Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz\n"
+	model, cores := parseCPUInfo(cpuinfo, 1)
+	if model != "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz" || cores != 2 {
+		t.Fatalf("parseCPUInfo = (%q, %d)", model, cores)
+	}
+
+	if got := detectVirtualization("6.8.0-1024-aws", "", "Amazon EC2", ""); got != "aws-ec2" {
+		t.Fatalf("aws-ec2 virtualization = %q", got)
+	}
+	if got := detectVirtualization("6.8.0", "", "QEMU", "Standard PC (i440FX + PIIX, 1996)"); got != "qemu" {
+		t.Fatalf("qemu virtualization = %q", got)
+	}
+	if got := detectVirtualization("6.8.0", "0::/docker/abcdef\n", "", ""); got != "docker" {
+		t.Fatalf("docker virtualization = %q", got)
+	}
+}

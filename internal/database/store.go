@@ -354,6 +354,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			)`,
 			`CREATE INDEX IF NOT EXISTS service_monitors_server_idx ON service_monitors(server_id)`,
 		},
+		{
+			`ALTER TABLE remote_servers ADD COLUMN provider TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE remote_servers ADD COLUMN provider_url TEXT NOT NULL DEFAULT ''`,
+		},
 	}
 
 	var current int
@@ -371,7 +375,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		for _, statement := range migrations[index] {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				if (index == 6 && strings.Contains(statement, "ADD COLUMN outbound_id") ||
-					index == 7 && strings.Contains(statement, "ADD COLUMN managed_kind")) &&
+					index == 7 && strings.Contains(statement, "ADD COLUMN managed_kind") ||
+					index == 12 && strings.Contains(statement, "ADD COLUMN provider")) &&
 					strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 					continue
 				}
@@ -870,7 +875,7 @@ func (s *Store) SaveTrafficState(ctx context.Context, state TrafficState) error 
 	return err
 }
 
-const remoteServerColumns = `id, name, role, country_code, host, token_hash, billing_mode, reset_day,
+const remoteServerColumns = `id, name, role, country_code, host, provider, provider_url, token_hash, billing_mode, reset_day,
 	quota_bytes, calibration_bytes, calibration_cycle, expires_at, notes, iface, last_rx, last_tx,
 	cycle_key, cycle_rx, cycle_tx, total_rx, total_tx, last_seen_at, created_at, updated_at`
 
@@ -878,7 +883,8 @@ func (s *Store) scanRemoteServer(row scanner) (model.RemoteServer, error) {
 	var server model.RemoteServer
 	var createdAt, updatedAt int64
 	err := row.Scan(
-		&server.ID, &server.Name, &server.Role, &server.CountryCode, &server.Host, &server.TokenHash,
+		&server.ID, &server.Name, &server.Role, &server.CountryCode, &server.Host,
+		&server.Provider, &server.ProviderURL, &server.TokenHash,
 		&server.BillingMode, &server.ResetDay, &server.QuotaBytes, &server.CalibrationBytes,
 		&server.CalibrationCycle, &server.ExpiresAt, &server.Notes, &server.Iface, &server.LastRX,
 		&server.LastTX, &server.CycleKey, &server.CycleRX, &server.CycleTX, &server.TotalRX,
@@ -901,11 +907,12 @@ func (s *Store) CreateRemoteServer(ctx context.Context, server model.RemoteServe
 	}
 	now := time.Now().Unix()
 	result, err := s.db.ExecContext(ctx,
-		`INSERT INTO remote_servers(name, role, country_code, host, token_hash, billing_mode, reset_day,
+		`INSERT INTO remote_servers(name, role, country_code, host, provider, provider_url, token_hash, billing_mode, reset_day,
 		 quota_bytes, calibration_bytes, calibration_cycle, expires_at, notes, iface, last_rx, last_tx,
 		 cycle_key, cycle_rx, cycle_tx, total_rx, total_tx, last_seen_at, created_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		server.Name, server.Role, server.CountryCode, server.Host, server.TokenHash, server.BillingMode,
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		server.Name, server.Role, server.CountryCode, server.Host, server.Provider, server.ProviderURL,
+		server.TokenHash, server.BillingMode,
 		server.ResetDay, server.QuotaBytes, server.CalibrationBytes, server.CalibrationCycle,
 		server.ExpiresAt, server.Notes, server.Iface, server.LastRX, server.LastTX, server.CycleKey,
 		server.CycleRX, server.CycleTX, server.TotalRX, server.TotalTX, server.LastSeenAt, now, now,
@@ -950,10 +957,10 @@ func (s *Store) RemoteServerByTokenHash(ctx context.Context, tokenHash string) (
 
 func (s *Store) UpdateRemoteServerMeta(ctx context.Context, server model.RemoteServer) (model.RemoteServer, error) {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE remote_servers SET name = ?, role = ?, country_code = ?, host = ?, billing_mode = ?,
+		`UPDATE remote_servers SET name = ?, role = ?, country_code = ?, host = ?, provider = ?, provider_url = ?, billing_mode = ?,
 		 reset_day = ?, quota_bytes = ?, calibration_bytes = ?, calibration_cycle = ?, expires_at = ?,
 		 notes = ?, updated_at = ? WHERE id = ?`,
-		server.Name, server.Role, server.CountryCode, server.Host, server.BillingMode, server.ResetDay,
+		server.Name, server.Role, server.CountryCode, server.Host, server.Provider, server.ProviderURL, server.BillingMode, server.ResetDay,
 		server.QuotaBytes, server.CalibrationBytes, server.CalibrationCycle, server.ExpiresAt,
 		server.Notes, time.Now().Unix(), server.ID,
 	)

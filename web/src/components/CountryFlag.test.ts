@@ -1,7 +1,12 @@
 import { createApp, nextTick, type App as VueApp } from "vue";
 import { afterEach, describe, expect, it } from "vitest";
 import CountryFlag from "./CountryFlag.vue";
-import { ISO_COUNTRY_CODES, resolveCountryFlag } from "../countries";
+import {
+  ensureAllCountryFlags,
+  ISO_COUNTRY_CODES,
+  isAllCountryFlagsLoaded,
+  resolveCountryFlag
+} from "../countries";
 
 let mountedApp: VueApp<Element> | null = null;
 
@@ -25,7 +30,24 @@ async function mountFlag(code?: string): Promise<HTMLElement> {
 }
 
 describe("CountryFlag", () => {
-  it("resolves all 249 ISO country codes to CSP-safe inline SVGs without fallback", () => {
+  it("renders common VPS flags synchronously before the lazy full pack loads", async () => {
+    for (const code of ["SG", "AU", "US", "GB", "JP", "CN", "HK", "TW", "DE"]) {
+      const flag = resolveCountryFlag(code);
+      expect(flag.isFallback, `${code} should be inlined synchronously`).toBe(false);
+    }
+    const el = await mountFlag("SG");
+    expect(el.hasAttribute("data-flag-fallback")).toBe(false);
+    expect(el.querySelector("svg")?.children.length ?? 0).toBeGreaterThan(0);
+  });
+
+  it("lazy-loads uncommon regions and resolves all 249 ISO country codes to CSP-safe SVGs", async () => {
+    const gmEl = await mountFlag("GM");
+    await ensureAllCountryFlags();
+    await nextTick();
+    expect(isAllCountryFlagsLoaded()).toBe(true);
+    expect(gmEl.hasAttribute("data-flag-fallback")).toBe(false);
+    expect(gmEl.querySelector("svg")?.children.length ?? 0).toBeGreaterThan(0);
+
     expect(ISO_COUNTRY_CODES).toHaveLength(249);
     const forbidden = /\bstyle\s*=|<style\b|\bid\s*=|url\(#|<script\b|<text\b/i;
 
@@ -43,6 +65,7 @@ describe("CountryFlag", () => {
   });
 
   it("renders representative flags including previously missing regions", async () => {
+    await ensureAllCountryFlags();
     const samples = [
       "GM", "GN", "GP", "GQ", "GS", "GR",
       "SG", "AU", "CN", "US", "GB", "NO",

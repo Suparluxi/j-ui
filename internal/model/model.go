@@ -135,6 +135,8 @@ type RemoteServer struct {
 	Role             string    `json:"role"`
 	CountryCode      string    `json:"countryCode"`
 	Host             string    `json:"host"`
+	Provider         string    `json:"provider"`
+	ProviderURL      string    `json:"providerUrl"`
 	TokenHash        string    `json:"-"`
 	BillingMode      string    `json:"billingMode"`
 	ResetDay         int       `json:"resetDay"`
@@ -158,18 +160,23 @@ type RemoteServer struct {
 
 // AgentReport 是 j-ui-agent 单次上报的精简指标（< 1 KB）。
 type AgentReport struct {
-	Hostname      string            `json:"hostname"`
-	OS            string            `json:"os"`
-	Arch          string            `json:"arch"`
-	Kernel        string            `json:"kernel"`
-	UptimeSeconds uint64            `json:"uptimeSeconds"`
-	AgentVersion  string            `json:"agentVersion"`
-	CPUPercent    float64           `json:"cpuPercent"`
-	Load          []float64         `json:"load"`
-	Memory        AgentMemory       `json:"memory"`
-	Disk          AgentDisk         `json:"disk"`
-	Network       AgentNetwork      `json:"network"`
-	SystemdUnits  map[string]string `json:"systemdUnits"`
+	Hostname       string            `json:"hostname"`
+	OS             string            `json:"os"`
+	Arch           string            `json:"arch"`
+	Kernel         string            `json:"kernel"`
+	CPUModel       string            `json:"cpuModel,omitempty"`
+	CPUCores       int               `json:"cpuCores,omitempty"`
+	Virtualization string            `json:"virtualization,omitempty"`
+	IPv4           string            `json:"ipv4,omitempty"`
+	IPv6           string            `json:"ipv6,omitempty"`
+	UptimeSeconds  uint64            `json:"uptimeSeconds"`
+	AgentVersion   string            `json:"agentVersion"`
+	CPUPercent     float64           `json:"cpuPercent"`
+	Load           []float64         `json:"load"`
+	Memory         AgentMemory       `json:"memory"`
+	Disk           AgentDisk         `json:"disk"`
+	Network        AgentNetwork      `json:"network"`
+	SystemdUnits   map[string]string `json:"systemdUnits"`
 }
 
 type AgentMemory struct {
@@ -194,21 +201,26 @@ type AgentNetwork struct {
 
 // RemoteRuntime 是主控内存中保存的最近一次 Agent 指标快照。
 type RemoteRuntime struct {
-	Hostname      string            `json:"hostname,omitempty"`
-	OS            string            `json:"os,omitempty"`
-	Arch          string            `json:"arch,omitempty"`
-	Kernel        string            `json:"kernel,omitempty"`
-	AgentVersion  string            `json:"agentVersion,omitempty"`
-	UptimeSeconds uint64            `json:"uptimeSeconds"`
-	CPUPercent    float64           `json:"cpuPercent"`
-	Load          []float64         `json:"load,omitempty"`
-	Memory        AgentMemory       `json:"memory"`
-	Disk          AgentDisk         `json:"disk"`
-	Interface     string            `json:"interface,omitempty"`
-	RXRate        uint64            `json:"rxBytesPerSecond"`
-	TXRate        uint64            `json:"txBytesPerSecond"`
-	SystemdUnits  map[string]string `json:"systemdUnits,omitempty"`
-	ReportedAt    int64             `json:"reportedAt"`
+	Hostname       string            `json:"hostname,omitempty"`
+	OS             string            `json:"os,omitempty"`
+	Arch           string            `json:"arch,omitempty"`
+	Kernel         string            `json:"kernel,omitempty"`
+	CPUModel       string            `json:"cpuModel,omitempty"`
+	CPUCores       int               `json:"cpuCores,omitempty"`
+	Virtualization string            `json:"virtualization,omitempty"`
+	IPv4           string            `json:"ipv4,omitempty"`
+	IPv6           string            `json:"ipv6,omitempty"`
+	AgentVersion   string            `json:"agentVersion,omitempty"`
+	UptimeSeconds  uint64            `json:"uptimeSeconds"`
+	CPUPercent     float64           `json:"cpuPercent"`
+	Load           []float64         `json:"load,omitempty"`
+	Memory         AgentMemory       `json:"memory"`
+	Disk           AgentDisk         `json:"disk"`
+	Interface      string            `json:"interface,omitempty"`
+	RXRate         uint64            `json:"rxBytesPerSecond"`
+	TXRate         uint64            `json:"txBytesPerSecond"`
+	SystemdUnits   map[string]string `json:"systemdUnits,omitempty"`
+	ReportedAt     int64             `json:"reportedAt"`
 }
 
 // ServiceMonitor 是业务心跳探针定义及最近一次检测结果。
@@ -260,14 +272,32 @@ type ServiceMonitorView struct {
 	ServerName string `json:"serverName"`
 }
 
+type LocalServerMeta struct {
+	Provider    string `json:"provider"`
+	ProviderURL string `json:"providerUrl"`
+	ExpiresAt   string `json:"expiresAt"`
+	Notes       string `json:"notes"`
+}
+
 type FleetLocal struct {
-	Name          string `json:"name"`
-	Host          string `json:"host"`
-	Hostname      string `json:"hostname"`
-	CountryCode   string `json:"countryCode"`
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
-	UptimeSeconds uint64 `json:"uptimeSeconds"`
+	Name            string `json:"name"`
+	Host            string `json:"host"`
+	Hostname        string `json:"hostname"`
+	CountryCode     string `json:"countryCode"`
+	Provider        string `json:"provider"`
+	ProviderURL     string `json:"providerUrl"`
+	ExpiresAt       string `json:"expiresAt"`
+	DaysUntilExpiry *int   `json:"daysUntilExpiry,omitempty"`
+	Notes           string `json:"notes"`
+	OS              string `json:"os"`
+	Kernel          string `json:"kernel,omitempty"`
+	Arch            string `json:"arch"`
+	CPUModel        string `json:"cpuModel,omitempty"`
+	CPUCores        int    `json:"cpuCores,omitempty"`
+	Virtualization  string `json:"virtualization,omitempty"`
+	IPv4            string `json:"ipv4,omitempty"`
+	IPv6            string `json:"ipv6,omitempty"`
+	UptimeSeconds   uint64 `json:"uptimeSeconds"`
 }
 
 type FleetOverview struct {

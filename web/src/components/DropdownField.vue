@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import CountryFlag from "./CountryFlag.vue";
+import { ensureAllCountryFlags } from "../countries";
 
 type DropdownValue = string | number;
 interface DropdownOption {
@@ -118,6 +119,11 @@ function closeFromOutside(event: PointerEvent) {
 }
 
 watch(() => props.modelValue, () => { query.value = ""; });
+watch(open, isOpen => {
+  if (isOpen && (props.searchable || props.leadingFlag)) {
+    void ensureAllCountryFlags();
+  }
+});
 
 onMounted(() => document.addEventListener("pointerdown", closeFromOutside));
 onBeforeUnmount(() => document.removeEventListener("pointerdown", closeFromOutside));

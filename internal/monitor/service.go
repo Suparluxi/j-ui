@@ -88,6 +88,8 @@ type Info struct {
 	OS             string `json:"os"`
 	Kernel         string `json:"kernel"`
 	Arch           string `json:"arch"`
+	CPUModel       string `json:"cpuModel,omitempty"`
+	CPUCores       int    `json:"cpuCores,omitempty"`
 	Hostname       string `json:"hostname"`
 	IPv4           string `json:"ipv4,omitempty"`
 	IPv6           string `json:"ipv6,omitempty"`
@@ -638,8 +640,10 @@ func SystemInfo() Info {
 			}
 		}
 	}
+	cpuModel, cpuCores := readCPUInfo()
 	return Info{
-		OS: osName, Kernel: kernel, Arch: runtime.GOARCH, Hostname: hostname,
+		OS: osName, Kernel: kernel, Arch: runtime.GOARCH,
+		CPUModel: cpuModel, CPUCores: cpuCores, Hostname: hostname,
 		IPv4: ipv4, IPv6: ipv6, CountryCode: countryCode(),
 		Virtualization: virtualization(kernel), TunAvailable: tunAvailable(),
 	}
@@ -699,6 +703,36 @@ func tunAvailable() bool {
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
+func readCPUInfo() (string, int) {
+	cores := runtime.NumCPU()
+	data, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return "", cores
+	}
+	var modelName string
+	var counted int
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		switch key {
+		case "processor":
+			counted++
+		case "model name", "Model Name", "Hardware":
+			if modelName == "" && value != "" {
+				modelName = strings.Join(strings.Fields(value), " ")
+			}
+		}
+	}
+	if counted > 0 {
+		cores = counted
+	}
+	return modelName, cores
+}
+
 func virtualization(kernel string) string {
 	if strings.Contains(strings.ToLower(kernel), "microsoft") {
 		return "wsl"
@@ -712,6 +746,27 @@ func virtualization(kernel string) string {
 		return "kubernetes"
 	case strings.Contains(value, "lxc"):
 		return "lxc"
+	}
+	vendorData, _ := os.ReadFile("/sys/class/dmi/id/sys_vendor")
+	productData, _ := os.ReadFile("/sys/class/dmi/id/product_name")
+	dmi := strings.ToLower(strings.TrimSpace(string(vendorData) + " " + string(productData)))
+	switch {
+	case strings.Contains(dmi, "amazon ec2"), strings.Contains(dmi, "aws"):
+		return "aws-ec2"
+	case strings.Contains(dmi, "google"):
+		return "gce"
+	case strings.Contains(dmi, "vmware"):
+		return "vmware"
+	case strings.Contains(dmi, "virtualbox"):
+		return "virtualbox"
+	case strings.Contains(dmi, "microsoft"):
+		return "hyper-v"
+	case strings.Contains(dmi, "xen"):
+		return "xen"
+	case strings.Contains(dmi, "kvm"):
+		return "kvm"
+	case strings.Contains(dmi, "qemu"):
+		return "qemu"
 	default:
 		return "unknown"
 	}

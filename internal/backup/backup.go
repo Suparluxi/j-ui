@@ -444,7 +444,7 @@ func validateLogicalState(databasePath, keyPath string) error {
 	}
 	foreignKeyRows.Close()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 1 || version > 12 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 1 || version > 13 {
 		return fmt.Errorf("backup has unsupported schema version %d", version)
 	}
 	var adminID, adminCount int
@@ -653,20 +653,30 @@ func validateLogicalState(databasePath, keyPath string) error {
 		exitRows.Close()
 	}
 	if version >= 12 {
-		serverRows, err := db.Query(`SELECT token_hash, billing_mode, reset_day FROM remote_servers`)
+		serverQuery := `SELECT token_hash, billing_mode, reset_day, '' FROM remote_servers`
+		if version >= 13 {
+			serverQuery = `SELECT token_hash, billing_mode, reset_day, provider_url FROM remote_servers`
+		}
+		serverRows, err := db.Query(serverQuery)
 		if err != nil {
 			return err
 		}
 		for serverRows.Next() {
-			var tokenHash, billingMode string
+			var tokenHash, billingMode, providerURL string
 			var resetDay int
-			if err := serverRows.Scan(&tokenHash, &billingMode, &resetDay); err != nil {
+			if err := serverRows.Scan(&tokenHash, &billingMode, &resetDay, &providerURL); err != nil {
 				serverRows.Close()
 				return err
 			}
 			if len(tokenHash) != 64 || !model.ValidTrafficBillingMode(billingMode) || resetDay < 1 || resetDay > 28 {
 				serverRows.Close()
 				return errors.New("backup contains an invalid remote server")
+			}
+			if trimmedURL := strings.TrimSpace(providerURL); trimmedURL != "" {
+				if !strings.HasPrefix(trimmedURL, "http://") && !strings.HasPrefix(trimmedURL, "https://") {
+					serverRows.Close()
+					return errors.New("backup contains an invalid remote server provider url")
+				}
 			}
 		}
 		if err := serverRows.Err(); err != nil {

@@ -124,8 +124,8 @@ func TestExplicitMigrationsAndEvents(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 12 {
-		t.Fatalf("schema version = %d, want 12", version)
+	if version != 13 {
+		t.Fatalf("schema version = %d, want 13", version)
 	}
 	if err := store.RecordEvent(context.Background(), "info", "test_event", "测试事件"); err != nil {
 		t.Fatal(err)
@@ -270,8 +270,8 @@ func TestMigrationFromRealVersionSixShape(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 12 {
-		t.Fatalf("migrated schema version = %d, want 12", version)
+	if version != 13 {
+		t.Fatalf("migrated schema version = %d, want 13", version)
 	}
 	if outbounds, err := store.ListOutbounds(context.Background()); err != nil || len(outbounds) != 0 {
 		t.Fatalf("migrated outbounds = %#v, err=%v", outbounds, err)
@@ -471,6 +471,7 @@ func TestFleetPersistenceAndCascadeDelete(t *testing.T) {
 	ctx := context.Background()
 	server, err := store.CreateRemoteServer(ctx, model.RemoteServer{
 		Name: "edge-tokyo", Role: "Web Edge", CountryCode: "AU", Host: "203.0.113.10",
+		Provider: "AWS Lightsail", ProviderURL: "https://lightsail.aws.amazon.com",
 		TokenHash: secure.HashToken("agent-token"), BillingMode: model.TrafficBillingBidirectional,
 		ResetDay: 1, QuotaBytes: 3072 << 30, ExpiresAt: "2027-06-30",
 		CycleKey: "2026-01-01", CycleRX: 100, CycleTX: 50, TotalRX: 100, TotalTX: 50,
@@ -478,7 +479,7 @@ func TestFleetPersistenceAndCascadeDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if server.ID == 0 || server.Name != "edge-tokyo" {
+	if server.ID == 0 || server.Name != "edge-tokyo" || server.Provider != "AWS Lightsail" || server.ProviderURL != "https://lightsail.aws.amazon.com" {
 		t.Fatalf("created server = %#v", server)
 	}
 	byToken, err := store.RemoteServerByTokenHash(ctx, secure.HashToken("agent-token"))
@@ -486,9 +487,11 @@ func TestFleetPersistenceAndCascadeDelete(t *testing.T) {
 		t.Fatalf("lookup by token hash = %#v err=%v", byToken, err)
 	}
 	server.Name = "Tokyo Edge"
+	server.Provider = "Vultr"
+	server.ProviderURL = "https://my.vultr.com"
 	server.QuotaBytes = 4096 << 30
 	updated, err := store.UpdateRemoteServerMeta(ctx, server)
-	if err != nil || updated.Name != "Tokyo Edge" || updated.QuotaBytes != 4096<<30 {
+	if err != nil || updated.Name != "Tokyo Edge" || updated.Provider != "Vultr" || updated.ProviderURL != "https://my.vultr.com" || updated.QuotaBytes != 4096<<30 {
 		t.Fatalf("updated server = %#v err=%v", updated, err)
 	}
 	if err := store.UpdateRemoteServerTokenHash(ctx, server.ID, secure.HashToken("next-token")); err != nil {

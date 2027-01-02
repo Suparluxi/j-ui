@@ -747,4 +747,131 @@ describe("J-UI single-page 3-column console", () => {
     expect(state.calls.some(call => call.path === "/api/v1/fleet/monitors/9" && call.method === "DELETE")).toBe(true);
     expect(monitorsCard.querySelectorAll(".monitor-row")).toHaveLength(0);
   });
+
+  it("hydrates dashboard in 1 request via /api/v1/bootstrap and shows VPS detail modal with provider website link", async () => {
+    const calls: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
+    let localMeta = {
+      name: "SG-Hub", host: "sg.example.com", hostname: "sg-node", countryCode: "SG",
+      provider: "ExampleCloud", providerUrl: "https://cloud.example.com/client",
+      expiresAt: "2027-06-30", daysUntilExpiry: 179, notes: "Primary Hub",
+      os: "Ubuntu 24.04 LTS", kernel: "6.8.0", arch: "amd64",
+      cpuModel: "AMD EPYC 7763", cpuCores: 1, virtualization: "kvm",
+      ipv4: "203.0.113.10", ipv6: "", uptimeSeconds: 86400
+    };
+    const remoteServer = {
+      id: 42, name: "edge-sydney", role: "Edge", countryCode: "AU", host: "198.51.100.20",
+      provider: "AWS Lightsail", providerUrl: "https://lightsail.aws.amazon.com/ls/webapp/home/instances",
+      billingMode: "bidirectional", resetDay: 1, quotaBytes: 3 * 1024 ** 4, calibrationBytes: 0,
+      expiresAt: "2027-06-30", notes: "Edge Node", iface: "ens5",
+      cycleRx: 4 * 1024 ** 3, cycleTx: 3 * 1024 ** 3, totalRx: 4 * 1024 ** 3, totalTx: 3 * 1024 ** 3,
+      lastSeenAt: 1798880000, state: "online", online: true,
+      cycleUsedBytes: 7 * 1024 ** 3, daysUntilExpiry: 179, resetDaysLeft: 29,
+      createdAt: "2027-01-01T00:00:00Z", updatedAt: "2027-01-02T00:00:00Z",
+      runtime: {
+        hostname: "edge-sydney-01", os: "Ubuntu 24.04 LTS", arch: "amd64", kernel: "6.8.0-1024-aws",
+        cpuModel: "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz", cpuCores: 2, virtualization: "aws-ec2",
+        ipv4: "198.51.100.20", ipv6: "", agentVersion: "2.1.0", uptimeSeconds: 172800, cpuPercent: 1.5,
+        load: [0.05, 0.04, 0.01],
+        memory: { usedBytes: 512 * 1024 ** 2, totalBytes: 2 * 1024 ** 3, percent: 25 },
+        disk: { usedBytes: 4 * 1024 ** 3, totalBytes: 60 * 1024 ** 3, percent: 6.7 },
+        interface: "ens5", rxBytesPerSecond: 1024, txBytesPerSecond: 512,
+        systemdUnits: { "nginx.service": "active" }, reportedAt: 1798880000
+      }
+    };
+
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      calls.push({ path, method, body });
+      if (path === "/api/v1/bootstrap" && method === "GET") {
+        return json({
+          language: "zh-CN",
+          authenticated: true,
+          session: { username: "admin", csrfToken: "csrf-boot", setupRequired: false, adminPath: "manage-test", defaultCredentials: false },
+          dashboard: {
+            nodes: [baseNode(1)],
+            outbounds: [],
+            status: {
+              cpuPercent: 3, memory: { usedBytes: 160 * 1024 ** 2, totalBytes: 469 * 1024 ** 2, percent: 34 },
+              disk: { usedBytes: 4 * 1024 ** 3, totalBytes: 10 * 1024 ** 3, percent: 40 },
+              network: { interface: "eth0", uploadBytesPerSecond: 512, downloadBytesPerSecond: 1024, uploadTotalBytes: 1024, downloadTotalBytes: 2048, cycleUsedBytes: 10 * 1024 ** 3, cycleQuotaBytes: 1024 ** 4, resetDay: 1, billingMode: "bidirectional" },
+              uptimeSeconds: 86400, load: [0.02, 0.01, 0.0],
+              services: { jui: "active", singBox: "active", singBoxVersion: "1.14.6", configVersion: 1, outboundStrategy: "prefer_ipv4" },
+              nodes: { total: 1, enabled: 1, faulted: 0 }, events: []
+            },
+            subscription: {
+              token: "tok", autoPath: "/sub/tok", base64Path: "/sub/tok?format=base64",
+              v2rayNPath: "/sub/tok?format=v2rayn", shadowrocketPath: "/sub/tok?format=shadowrocket",
+              clashPath: "/sub/tok?format=clash", clashGlobalPath: "/sub/tok?format=clash&profile=global",
+              singBoxPath: "/sub/tok?format=singbox"
+            },
+            systemInfo: { hostname: "sg-node", os: "Ubuntu 24.04 LTS", kernel: "6.8.0", arch: "amd64", cpuModel: "AMD EPYC 7763", cpuCores: 1, virtualization: "kvm", ipv4: "203.0.113.10", countryCode: "SG", mockMode: true },
+            serverName: "SG-Hub",
+            publicHost: "sg.example.com",
+            nodePortSettings: { startPort: 8881, nextPort: 8882 },
+            protocolPrerequisites: { httpsIngressEnabled: false, httpsIngressDomain: "", cloudflareTunnelEnabled: false, cloudflareTunnelDomain: "", certificateMode: "auto", certificateReady: false },
+            trafficSettings: { resetDay: 1, billingMode: "bidirectional", quotaBytes: 1024 ** 4, calibrationBytes: 0 },
+            outboundStrategy: "prefer_ipv4",
+            subscriptionRules: { directDomains: [], proxyDomains: [], blockQuic: true },
+            fleetOverview: { local: localMeta, servers: [remoteServer], monitors: [], generatedAt: 1798880000 },
+            landing: { enabled: false }
+          }
+        });
+      }
+      if (path === "/api/v1/fleet/local" && method === "PUT") {
+        localMeta = { ...localMeta, provider: String(body?.provider ?? ""), providerUrl: String(body?.providerUrl ?? ""), expiresAt: String(body?.expiresAt ?? ""), notes: String(body?.notes ?? "") };
+        return json({ local: localMeta });
+      }
+      return json({ code: "not_found", message: "not found" }, 404);
+    }));
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    mountedApp = createApp(App);
+    mountedApp.mount(root);
+    await settle();
+
+    // Only 1 HTTP request on initial page load!
+    expect(calls.map(c => c.path)).toEqual(["/api/v1/bootstrap"]);
+
+    // Click remote server row -> opens VPS detail modal with hardware specs + provider direct link.
+    const remoteTrigger = root.querySelector<HTMLButtonElement>("[data-server='42'] [data-op='server-detail']")!;
+    remoteTrigger.click();
+    await nextTick();
+    const detailModal = root.querySelector("[data-testid='server-detail-modal']")!;
+    expect(detailModal).not.toBeNull();
+    expect(detailModal.textContent).toContain("AWS Lightsail");
+    expect(detailModal.textContent).toContain("Intel(R) Xeon(R) Platinum 8259CL");
+    expect(detailModal.textContent).toContain("2 vCPU");
+    expect(detailModal.textContent).toContain("aws-ec2");
+    expect(detailModal.textContent).toContain("nginx.service");
+    const link = detailModal.querySelector<HTMLAnchorElement>("[data-testid='server-provider-link']")!;
+    expect(link.getAttribute("href")).toBe("https://lightsail.aws.amazon.com/ls/webapp/home/instances");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+
+    (detailModal.querySelector(".modal-head button[aria-label='关闭']") as HTMLButtonElement).click();
+    await nextTick();
+
+    // Click local hub row -> opens detail modal -> click Edit Local Info -> save PUT /api/v1/fleet/local.
+    const localTrigger = root.querySelector<HTMLButtonElement>("[data-server='local'] [data-op='server-detail']")!;
+    localTrigger.click();
+    await nextTick();
+    const localDetail = root.querySelector("[data-testid='server-detail-modal']")!;
+    expect(localDetail.textContent).toContain("ExampleCloud");
+    expect(localDetail.textContent).toContain("AMD EPYC 7763");
+    const editBtn = Array.from(localDetail.querySelectorAll("button")).find(btn => btn.textContent?.includes("编辑本机信息"))!;
+    editBtn.click();
+    await nextTick();
+    const providerInput = root.querySelector<HTMLInputElement>("#local-provider")!;
+    providerInput.value = "ExampleCloud SG";
+    providerInput.dispatchEvent(new Event("input", { bubbles: true }));
+    const localForm = root.querySelector<HTMLFormElement>("#local-provider")!.closest("form")!;
+    localForm.dispatchEvent(new Event("submit", { bubbles: true }));
+    await settle();
+    expect(calls.some(c => c.path === "/api/v1/fleet/local" && c.method === "PUT" && c.body?.provider === "ExampleCloud SG")).toBe(true);
+    expect(root.querySelector("[data-testid='server-detail-modal']")?.textContent).toContain("ExampleCloud SG");
+  });
 });

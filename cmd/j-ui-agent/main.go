@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,7 +27,7 @@ import (
 	"time"
 )
 
-var Version = "2.0.1"
+var Version = "2.1.0"
 
 const (
 	reportPath      = "/api/v1/agent/report"
@@ -79,18 +80,23 @@ type networkMetrics struct {
 }
 
 type report struct {
-	Hostname      string            `json:"hostname"`
-	OS            string            `json:"os"`
-	Arch          string            `json:"arch"`
-	Kernel        string            `json:"kernel"`
-	UptimeSeconds uint64            `json:"uptimeSeconds"`
-	AgentVersion  string            `json:"agentVersion"`
-	CPUPercent    float64           `json:"cpuPercent"`
-	Load          []float64         `json:"load"`
-	Memory        memoryMetrics     `json:"memory"`
-	Disk          diskMetrics       `json:"disk"`
-	Network       networkMetrics    `json:"network"`
-	SystemdUnits  map[string]string `json:"systemdUnits,omitempty"`
+	Hostname       string            `json:"hostname"`
+	OS             string            `json:"os"`
+	Arch           string            `json:"arch"`
+	Kernel         string            `json:"kernel"`
+	CPUModel       string            `json:"cpuModel,omitempty"`
+	CPUCores       int               `json:"cpuCores,omitempty"`
+	Virtualization string            `json:"virtualization,omitempty"`
+	IPv4           string            `json:"ipv4,omitempty"`
+	IPv6           string            `json:"ipv6,omitempty"`
+	UptimeSeconds  uint64            `json:"uptimeSeconds"`
+	AgentVersion   string            `json:"agentVersion"`
+	CPUPercent     float64           `json:"cpuPercent"`
+	Load           []float64         `json:"load"`
+	Memory         memoryMetrics     `json:"memory"`
+	Disk           diskMetrics       `json:"disk"`
+	Network        networkMetrics    `json:"network"`
+	SystemdUnits   map[string]string `json:"systemdUnits,omitempty"`
 }
 
 type reportResponse struct {
@@ -326,14 +332,28 @@ func (c *collector) collect(now time.Time) report {
 	if data, err := c.readFile("/proc/uptime"); err == nil {
 		uptimeSeconds = parseUptime(string(data))
 	}
+	cpuModel, cpuCores := "", runtime.NumCPU()
+	if data, err := c.readFile("/proc/cpuinfo"); err == nil {
+		cpuModel, cpuCores = parseCPUInfo(string(data), cpuCores)
+	}
+	cgroupData, _ := c.readFile("/proc/1/cgroup")
+	vendorData, _ := c.readFile("/sys/class/dmi/id/sys_vendor")
+	productData, _ := c.readFile("/sys/class/dmi/id/product_name")
+	virt := detectVirtualization(kernel, string(cgroupData), string(vendorData), string(productData))
+	ipv4, ipv6 := interfaceAddresses()
 	result := report{
-		Hostname:      hostname,
-		OS:            osName,
-		Arch:          runtime.GOARCH,
-		Kernel:        kernel,
-		UptimeSeconds: uptimeSeconds,
-		AgentVersion:  Version,
-		Load:          []float64{0, 0, 0},
+		Hostname:       hostname,
+		OS:             osName,
+		Arch:           runtime.GOARCH,
+		Kernel:         kernel,
+		CPUModel:       cpuModel,
+		CPUCores:       cpuCores,
+		Virtualization: virt,
+		IPv4:           ipv4,
+		IPv6:           ipv6,
+		UptimeSeconds:  uptimeSeconds,
+		AgentVersion:   Version,
+		Load:           []float64{0, 0, 0},
 	}
 
 	if data, err := c.readFile("/proc/stat"); err == nil {
@@ -413,6 +433,98 @@ func parseOSRelease(data string) string {
 		}
 	}
 	return "Linux"
+}
+
+func parseCPUInfo(data string, fallbackCores int) (string, int) {
+	var modelName string
+	var counted int
+	for _, line := range strings.Split(data, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		switch key {
+		case "processor":
+			counted++
+		case "model name", "Model Name", "Hardware":
+			if modelName == "" && value != "" {
+				modelName = strings.Join(strings.Fields(value), " ")
+			}
+		}
+	}
+	if counted > 0 {
+		return modelName, counted
+	}
+	return modelName, fallbackCores
+}
+
+func detectVirtualization(kernel, cgroup, vendor, product string) string {
+	if strings.Contains(strings.ToLower(kernel), "microsoft") {
+		return "wsl"
+	}
+	lowerCgroup := strings.ToLower(cgroup)
+	switch {
+	case strings.Contains(lowerCgroup, "docker"):
+		return "docker"
+	case strings.Contains(lowerCgroup, "kubepods"):
+		return "kubernetes"
+	case strings.Contains(lowerCgroup, "lxc"):
+		return "lxc"
+	}
+	dmi := strings.ToLower(strings.TrimSpace(vendor + " " + product))
+	switch {
+	case strings.Contains(dmi, "amazon ec2"), strings.Contains(dmi, "aws"):
+		return "aws-ec2"
+	case strings.Contains(dmi, "google"):
+		return "gce"
+	case strings.Contains(dmi, "vmware"):
+		return "vmware"
+	case strings.Contains(dmi, "virtualbox"):
+		return "virtualbox"
+	case strings.Contains(dmi, "microsoft"):
+		return "hyper-v"
+	case strings.Contains(dmi, "xen"):
+		return "xen"
+	case strings.Contains(dmi, "kvm"):
+		return "kvm"
+	case strings.Contains(dmi, "qemu"):
+		return "qemu"
+	default:
+		return ""
+	}
+}
+
+func interfaceAddresses() (string, string) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", ""
+	}
+	var ipv4, ipv6 net.IP
+	for _, address := range addrs {
+		ip, _, err := net.ParseCIDR(address.String())
+		if err != nil || ip == nil || !ip.IsGlobalUnicast() || ip.IsLoopback() {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			if ipv4 == nil || (ipv4.IsPrivate() && !v4.IsPrivate()) {
+				ipv4 = append(net.IP(nil), v4...)
+			}
+			continue
+		}
+		if ipv6 == nil || (ipv6.IsPrivate() && !ip.IsPrivate()) {
+			ipv6 = append(net.IP(nil), ip...)
+		}
+	}
+	var v4Text, v6Text string
+	if ipv4 != nil {
+		v4Text = ipv4.String()
+	}
+	if ipv6 != nil {
+		v6Text = ipv6.String()
+	}
+	return v4Text, v6Text
 }
 
 func parseUptime(data string) uint64 {

@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -1057,7 +1058,7 @@ func TestFleetAgentReportAndManagementAPI(t *testing.T) {
 	handler := api.NewHandler(fstest.MapFS{"index.html": {Data: []byte("J-UI")}}, app.Dependencies)
 
 	health := performJSON(handler, http.MethodGet, "/api/v1/health", nil, "", "")
-	if health.Code != http.StatusOK || !bytes.Contains(health.Body.Bytes(), []byte(`"version":"2.0.1"`)) {
+	if health.Code != http.StatusOK || !bytes.Contains(health.Body.Bytes(), []byte(`"version":"2.1.0"`)) {
 		t.Fatalf("health = %d %s", health.Code, health.Body.String())
 	}
 	unauthorizedOverview := performJSON(handler, http.MethodGet, "/api/v1/fleet/overview", nil, "", "")
@@ -1646,5 +1647,179 @@ func TestUniversalSubscriptionUAAdaptation(t *testing.T) {
 	override := getWithUA(subInfo["autoPath"]+"?format=clash", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", "text/html")
 	if override.Code != http.StatusOK || override.Header().Get("Content-Type") != "application/yaml; charset=utf-8" {
 		t.Fatalf("explicit format override failed: status=%d ct=%q", override.Code, override.Header().Get("Content-Type"))
+	}
+}
+
+func TestBootstrapGzipCacheAndLocalFleetMeta(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Config{
+		ListenAddress: "127.0.0.1:8080",
+		DataDir:       filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "config"),
+		DatabasePath:  filepath.Join(root, "data", "j-ui.db"),
+		SecretKeyPath: filepath.Join(root, "config", "secret.key"),
+		SingBoxConfig: filepath.Join(root, "config", "sing-box.json"),
+		SessionTTL:    time.Hour, MockEngine: true,
+	}
+	app, err := application.New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	assetBody := strings.Repeat("console.log('j-ui');\n", 120)
+	handler := api.NewHandler(fstest.MapFS{
+		"index.html":            {Data: []byte("<!doctype html><html><body>J-UI</body></html>")},
+		"assets/index-abc12.js": {Data: []byte(assetBody)},
+	}, app.Dependencies)
+
+	// 1. Unauthenticated /api/v1/bootstrap returns language and authenticated=false with no-store.
+	unauth := performJSON(handler, http.MethodGet, "/api/v1/bootstrap", nil, "", "")
+	if unauth.Code != http.StatusOK {
+		t.Fatalf("unauth bootstrap = %d %s", unauth.Code, unauth.Body.String())
+	}
+	if !strings.Contains(unauth.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("bootstrap Cache-Control = %q, want no-store", unauth.Header().Get("Cache-Control"))
+	}
+	var unauthPayload struct {
+		Language      string `json:"language"`
+		Authenticated bool   `json:"authenticated"`
+		Dashboard     any    `json:"dashboard"`
+	}
+	if err := json.NewDecoder(unauth.Body).Decode(&unauthPayload); err != nil {
+		t.Fatal(err)
+	}
+	if unauthPayload.Language != "zh-CN" || unauthPayload.Authenticated || unauthPayload.Dashboard != nil {
+		t.Fatalf("unexpected unauth bootstrap = %#v", unauthPayload)
+	}
+
+	// 2. Static asset caching + gzip compression vs index.html no-store.
+	assetReq := httptest.NewRequest(http.MethodGet, "/"+app.Credentials.AdminPath+"/assets/index-abc12.js", nil)
+	assetReq.Header.Set("Accept-Encoding", "gzip")
+	assetRec := httptest.NewRecorder()
+	handler.ServeHTTP(assetRec, assetReq)
+	if assetRec.Code != http.StatusOK {
+		t.Fatalf("asset status = %d", assetRec.Code)
+	}
+	if got := assetRec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("asset Cache-Control = %q", got)
+	}
+	if got := assetRec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("asset Content-Encoding = %q, want gzip", got)
+	}
+	if !strings.Contains(assetRec.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("asset Vary = %q, want Accept-Encoding", assetRec.Header().Get("Vary"))
+	}
+	gzReader, err := gzip.NewReader(bytes.NewReader(assetRec.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decompressed, err := io.ReadAll(gzReader)
+	_ = gzReader.Close()
+	if err != nil || string(decompressed) != assetBody {
+		t.Fatalf("decompressed asset mismatch: err=%v len=%d", err, len(decompressed))
+	}
+
+	indexReq := httptest.NewRequest(http.MethodGet, "/"+app.Credentials.AdminPath+"/", nil)
+	indexRec := httptest.NewRecorder()
+	handler.ServeHTTP(indexRec, indexReq)
+	if !strings.Contains(indexRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("index Cache-Control = %q, want no-store", indexRec.Header().Get("Cache-Control"))
+	}
+
+	// 3. Login, configure public host, local hub meta, and remote server provider/providerUrl.
+	login := performJSON(handler, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin", "password": app.Credentials.Password,
+	}, "", "")
+	cookie := login.Result().Cookies()[0]
+	var session struct {
+		CSRFToken string `json:"csrfToken"`
+	}
+	_ = json.NewDecoder(login.Body).Decode(&session)
+
+	performJSON(handler, http.MethodPut, "/api/v1/settings/public-host", map[string]any{"publicHost": "sg.example.com"}, cookie.String(), session.CSRFToken)
+
+	localPut := performJSON(handler, http.MethodPut, "/api/v1/fleet/local", map[string]any{
+		"provider":    "ExampleCloud",
+		"providerUrl": "https://cloud.example.com/client",
+		"expiresAt":   "2027-06-30",
+		"notes":       "Main hub",
+	}, cookie.String(), session.CSRFToken)
+	if localPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/fleet/local = %d %s", localPut.Code, localPut.Body.String())
+	}
+	localGet := performJSON(handler, http.MethodGet, "/api/v1/fleet/local", nil, cookie.String(), "")
+	if localGet.Code != http.StatusOK || !strings.Contains(localGet.Body.String(), "ExampleCloud") {
+		t.Fatalf("GET /api/v1/fleet/local = %d %s", localGet.Code, localGet.Body.String())
+	}
+
+	badLocal := performJSON(handler, http.MethodPut, "/api/v1/fleet/local", map[string]any{
+		"provider": "Bad", "providerUrl": "javascript:alert(1)",
+	}, cookie.String(), session.CSRFToken)
+	if badLocal.Code != http.StatusBadRequest {
+		t.Fatalf("invalid providerUrl status = %d, want 400", badLocal.Code)
+	}
+
+	srvCreated := performJSON(handler, http.MethodPost, "/api/v1/fleet/servers", map[string]any{
+		"name": "edge-sydney", "countryCode": "AU", "host": "198.51.100.20",
+		"provider": "AWS Lightsail", "providerUrl": "https://lightsail.aws.amazon.com",
+		"resetDay": 1, "quotaBytes": 3 << 40,
+	}, cookie.String(), session.CSRFToken)
+	if srvCreated.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/fleet/servers = %d %s", srvCreated.Code, srvCreated.Body.String())
+	}
+
+	// 4. Authenticated /api/v1/bootstrap with gzip returns full dashboard in 1 request.
+	bootReq := httptest.NewRequest(http.MethodGet, "/api/v1/bootstrap", nil)
+	bootReq.Header.Set("Cookie", cookie.String())
+	bootReq.Header.Set("Accept-Encoding", "gzip")
+	bootRec := httptest.NewRecorder()
+	handler.ServeHTTP(bootRec, bootReq)
+	if bootRec.Code != http.StatusOK || bootRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("auth bootstrap status=%d encoding=%q", bootRec.Code, bootRec.Header().Get("Content-Encoding"))
+	}
+	bootGZ, err := gzip.NewReader(bytes.NewReader(bootRec.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootBody, err := io.ReadAll(bootGZ)
+	_ = bootGZ.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bootPayload struct {
+		Language      string `json:"language"`
+		Authenticated bool   `json:"authenticated"`
+		Session       *struct {
+			Username  string `json:"username"`
+			CSRFToken string `json:"csrfToken"`
+		} `json:"session"`
+		Dashboard *struct {
+			PublicHost    string              `json:"publicHost"`
+			FleetOverview model.FleetOverview `json:"fleetOverview"`
+		} `json:"dashboard"`
+	}
+	if err := json.Unmarshal(bootBody, &bootPayload); err != nil {
+		t.Fatalf("decode bootstrap: %v", err)
+	}
+	if !bootPayload.Authenticated || bootPayload.Session == nil || bootPayload.Session.CSRFToken == "" || bootPayload.Dashboard == nil {
+		t.Fatalf("incomplete bootstrap payload: %#v", bootPayload)
+	}
+	if bootPayload.Dashboard.PublicHost != "sg.example.com" ||
+		bootPayload.Dashboard.FleetOverview.Local.Provider != "ExampleCloud" ||
+		len(bootPayload.Dashboard.FleetOverview.Servers) != 1 ||
+		bootPayload.Dashboard.FleetOverview.Servers[0].ProviderURL != "https://lightsail.aws.amazon.com" {
+		t.Fatalf("bootstrap fleet/meta mismatch: %#v", bootPayload.Dashboard)
+	}
+
+	// 5. SSE /api/v1/events must NEVER be gzip-compressed.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	sseCancel()
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil).WithContext(sseCtx)
+	sseReq.Header.Set("Cookie", cookie.String())
+	sseReq.Header.Set("Accept-Encoding", "gzip")
+	sseRec := httptest.NewRecorder()
+	handler.ServeHTTP(sseRec, sseReq)
+	if sseRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("SSE must not set Content-Encoding, got %q", sseRec.Header().Get("Content-Encoding"))
 	}
 }

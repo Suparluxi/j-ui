@@ -2,6 +2,18 @@
 
 本文件记录 J-UI 的版本变更历史，版本号遵循语义化版本规范。
 
+## [v2.1.0] - 2027-01-02
+
+### 新增
+- **VPS 详细信息弹窗与服务商官网直达**：点击首页「服务器机群」中任意服务器（含本机主控与远程被控机）名称区域即可打开 VPS 详细信息弹窗，实时展示 CPU/内存/磁盘/网速、服务商名称、**「打开官网 ↗」**直达链接（仅允许 `http://`/`https://`，`target="_blank" rel="noopener noreferrer"`）、公网地址与 IPv4/IPv6 一键复制、CPU 型号与核数、内核/架构/虚拟化、月度与历史累计流量、关联 `systemd` 服务及业务心跳。
+- **本机与远程服务商元信息持久化**：SQLite schema 迁移至 **v13**（幂等迁移），为 `remote_servers` 新增 `provider`、`provider_url` 字段并同步升级备份校验上限；新增 `GET/PUT /api/v1/fleet/local` 维护本机主控的服务商、官网链接、到期日与备注。
+- **硬件与网络参数自动采集**：主控端 `internal/monitor` 与远程探针 `j-ui-agent` 同步自动采集 `cpuModel`、`cpuCores`、`virtualization`（DMI + cgroup）、`ipv4`、`ipv6`，无需手动填写硬件规格。
+
+### 性能优化
+- **首屏 1-RTT 聚合加载**：新增 `GET /api/v1/bootstrap`（`Cache-Control: no-store`），将首屏语言、登录态与仪表盘 14 项数据合并为单次请求，大幅降低高延迟/Cloudflare 代理链路下的首屏加载等待。
+- **HTTP Gzip 压缩与静态资源强缓存**：新增池化 `gzip` 响应压缩中间件（自动跳过 SSE `/api/v1/events`、备份归档与 `HEAD`/`Range` 请求并补充 `Vary: Accept-Encoding`）；对 Vite 哈希资源 `/assets/*` 下发 `Cache-Control: public, max-age=31536000, immutable`，`index.html` 保持 `no-store`。
+- **249 面国旗按需拆包**：主包仅同步内联 24 个常见 VPS 地区国旗，其余 225 面冷门国旗拆为独立懒加载 chunk（展开国家选择器或渲染冷门地区时按需加载），主 JS 体积从 `461.5 kB` 降至 `321.15 kB`（gzip `102.49 kB`）。
+
 ## [v2.0.1] - 2027-01-02
 
 ### 修复与优化

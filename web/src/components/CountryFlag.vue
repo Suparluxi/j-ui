@@ -1,11 +1,30 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { resolveCountryFlag } from "../countries";
+import { computed, watch } from "vue";
+import {
+  ensureAllCountryFlags,
+  flagsRevision,
+  isAllCountryFlagsLoaded,
+  isValidCountryCode,
+  resolveCountryFlag
+} from "../countries";
 
 const props = defineProps<{ code?: string }>();
 
 const normalized = computed(() => (props.code || "").trim().toUpperCase());
-const flag = computed(() => resolveCountryFlag(normalized.value));
+const flag = computed(() => {
+  void flagsRevision.value;
+  return resolveCountryFlag(normalized.value);
+});
+
+watch(
+  [normalized, () => flag.value.isFallback],
+  ([code, isFallback]) => {
+    if (isFallback && isValidCountryCode(code) && !isAllCountryFlagsLoaded()) {
+      void ensureAllCountryFlags();
+    }
+  },
+  { immediate: true }
+);
 </script>
 
 <template>

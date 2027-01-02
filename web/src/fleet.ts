@@ -9,6 +9,11 @@ export interface RemoteRuntime {
   os?: string;
   arch?: string;
   kernel?: string;
+  cpuModel?: string;
+  cpuCores?: number;
+  virtualization?: string;
+  ipv4?: string;
+  ipv6?: string;
   agentVersion?: string;
   uptimeSeconds: number;
   cpuPercent: number;
@@ -30,6 +35,8 @@ export interface RemoteServerView {
   role: string;
   countryCode: string;
   host: string;
+  provider: string;
+  providerUrl: string;
   billingMode: string;
   resetDay: number;
   quotaBytes: number;
@@ -82,8 +89,19 @@ export interface FleetLocal {
   host: string;
   hostname: string;
   countryCode: string;
+  provider: string;
+  providerUrl: string;
+  expiresAt: string;
+  daysUntilExpiry?: number;
+  notes: string;
   os: string;
+  kernel: string;
   arch: string;
+  cpuModel: string;
+  cpuCores: number;
+  virtualization: string;
+  ipv4: string;
+  ipv6: string;
   uptimeSeconds: number;
 }
 
